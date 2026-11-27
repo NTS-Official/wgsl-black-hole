@@ -1,0 +1,621 @@
+struct Uniforms {
+  resolution: vec2f,
+  // x is the accumulation sample index. The pixel centre is offset by a
+  // per-pixel phase evolved from this index, so successive frames sweep
+  // different sub-pixel positions and their running average is anti-aliased.
+  jitter: vec2f,
+  camera: vec4f,
+  pan: vec4f,
+  hole: vec4f,
+  disk: vec4f,
+  render: vec4f,
+  // x is the sky brightness, y the panorama rotation, z flags whether the plate
+  // loaded, w is unused.
+  sky: vec4f,
+  right: vec4f,
+  up: vec4f,
+  forward: vec4f,
+  origin: vec4f,
+};
+
+struct RayState {
+  r: f32,
+  theta: f32,
+  phi: f32,
+  pr: f32,
+  ptheta: f32,
+  energy: f32,
+  angularMomentum: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> diskTable: array<vec4f>;
+@group(0) @binding(2) var<storage, read> blackbodyTable: array<vec4f>;
+// [escaped, captured, failed, steps, samples]; only every 4th pixel reports so
+// the atomics do not dominate the frame cost.
+@group(0) @binding(3) var<storage, read_write> statistics: array<atomic<u32>>;
+// The previous accumulation. Each frame blends one jittered sample into it, so a
+// static view converges to an anti-aliased average instead of aliasing the
+// strongly lensed higher-order disk images into dotted bands.
+@group(0) @binding(4) var previousFrame: texture_2d<f32>;
+// Equirectangular photographic sky plate. It is sampled only for rays that
+// escape, so it costs nothing on captured or disk-terminated rays.
+@group(0) @binding(5) var skyTexture: texture_2d<f32>;
+@group(0) @binding(6) var skySampler: sampler;
+
+const PI: f32 = 3.141592653589793;
+const TAU: f32 = 6.283185307179586;
+const HALF_PI: f32 = 1.5707963267948966;
+const BLACKBODY_MAX_T: f32 = 60000.0;
+
+// Fold an azimuth into (-PI, PI].
+//
+// Only cos(phi) and sin(phi) are ever read back, so the folded value describes
+// exactly the same direction. It matters numerically: a meridional camera ray
+// sweeps most of a full turn of azimuth per polar oscillation, so a long trace
+// pushes |phi| into the hundreds. In float32 the ulp at |phi| ~ 300 is ~3e-5 rad
+// and neighbouring pixels end up several ulps apart -- which is precisely the
+// bright line that ran down the middle of the frame. A float64 mirror drifts by
+// ~1e-14 instead, which is why it never reproduced the artefact.
+fn wrapAngle(value: f32) -> f32 {
+  let folded = value - TAU * round(value / TAU);
+  return select(folded - TAU, select(folded + TAU, folded, folded <= -PI), folded > PI);
+}
+
+struct Metric {
+  sigma: f32,
+  delta: f32,
+  sinTheta: f32,
+  cosTheta: f32,
+  gtt: f32,
+  gtphi: f32,
+  gphiphi: f32,
+};
+
+fn metric(r: f32, theta: f32) -> Metric {
+  let a = u.hole.x;
+  let q = u.hole.y;
+  let s = sin(theta);
+  let c = cos(theta);
+  let sigma = r * r + a * a * c * c;
+  let delta = r * r - 2.0 * r + a * a + q * q;
+  let rho2 = r * r + a * a;
+  let bigA = rho2 * rho2 - a * a * delta * s * s;
+  var m: Metric;
+  m.sigma = sigma;
+  m.delta = delta;
+  m.sinTheta = s;
+  m.cosTheta = c;
+  m.gtt = -(1.0 - (2.0 * r - q * q) / sigma);
+  m.gtphi = -a * (2.0 * r - q * q) * s * s / sigma;
+  m.gphiphi = bigA * s * s / sigma;
+  return m;
+}
+
+fn makeRay(pixel: vec2f) -> RayState {
+  let r = u.camera.x;
+  let theta = u.camera.w;
+  let phi = u.camera.z;
+  let er = vec3f(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
+  let et = vec3f(cos(theta) * cos(phi), cos(theta) * sin(phi), -sin(theta));
+  let ep = vec3f(-sin(phi), cos(phi), 0.0);
+
+  // Sample pixel centres plus a sub-pixel offset, not corners: sampling the
+  // corner puts one whole column at exactly ndc.x == 0, where the ray is
+  // strictly meridional (p_phi == 0) and the planar trajectory degenerates into
+  // a visibly over-bright line of repeatedly re-sampled disk emission. The
+  // offset walks a rotated R2 sequence shifted by a per-pixel phase, so the
+  // accumulation average converges to an anti-aliased image instead of locking
+  // onto one aliased sample.
+  let phase = fract(sin(dot(pixel, vec2f(12.9898, 78.233))) * 43758.5453);
+  let offset = fract(vec2f(0.7548776662, 0.5698402910) * u.jitter.x +
+                     vec2f(phase, phase * 0.6180339887)) - 0.5;
+  let sample = pixel + 0.5 + offset;
+  let ndc = vec2f(2.0 * sample.x / u.resolution.x - 1.0,
+                  1.0 - 2.0 * sample.y / u.resolution.y);
+  let tanHalfFov = tan(0.5 * u.camera.y * PI / 180.0);
+  let aspect = u.resolution.x / u.resolution.y;
+  // Look-at offset is folded into the basis on the CPU, so pan is not repeated.
+  let direction = normalize(u.forward.xyz +
+    u.right.xyz * (ndc.x * tanHalfFov * aspect) +
+    u.up.xyz * (ndc.y * tanHalfFov));
+  let nr = dot(direction, er);
+  let nt = dot(direction, et);
+  let np = dot(direction, ep);
+
+  let m = metric(r, theta);
+  // Static observer tetrad: the measured energy is one. The azimuthal leg is
+  // orthogonal to the observer four-velocity, which mixes E into L when
+  // g_tphi != 0: p_phih = (L + g_tphi E / g_tt) / N, so L = N p_phih - g_tphi E / g_tt.
+  let staticEnergy = sqrt(max(-m.gtt, 1e-6));
+  let normPhi = sqrt(max(m.gphiphi - m.gtphi * m.gtphi / m.gtt, 1e-10));
+  var ray: RayState;
+  ray.r = r;
+  ray.theta = theta;
+  ray.phi = phi;
+  ray.pr = nr * sqrt(m.sigma / max(m.delta, 1e-8));
+  ray.ptheta = nt * sqrt(m.sigma);
+  ray.energy = staticEnergy;
+  ray.angularMomentum = np * normPhi - m.gtphi * staticEnergy / m.gtt;
+  return ray;
+}
+
+fn safeSin(theta: f32) -> f32 {
+  let s = sin(theta);
+  if abs(s) < 1e-4 {
+    return select(1e-4, -1e-4, s < 0.0);
+  }
+  return s;
+}
+
+// U = D/Delta + L^2/sin^2(theta), with
+// D = -A E^2 + 2 a (2r - Q^2) E L - a^2 L^2.
+// K = Sigma H = (Delta p_r^2 + p_theta^2 + U)/2 so K = 0 on null geodesics.
+fn potentialGradient(r: f32, theta: f32, energy: f32, angularMomentum: f32) -> vec2f {
+  let a = u.hole.x;
+  let q = u.hole.y;
+  let a2 = a * a;
+  let s = safeSin(theta);
+  let c = cos(theta);
+  let s2 = s * s;
+  let delta = r * r - 2.0 * r + a2 + q * q;
+  let dDelta = 2.0 * (r - 1.0);
+  let rho2 = r * r + a2;
+  let bigA = rho2 * rho2 - a2 * delta * s2;
+  let dAr = 4.0 * r * rho2 - a2 * dDelta * s2;
+  let dAt = -a2 * delta * 2.0 * s * c;
+  let b = a * (2.0 * r - q * q);
+  let e2 = energy * energy;
+  let l2 = angularMomentum * angularMomentum;
+  let el = energy * angularMomentum;
+  let d = -bigA * e2 + 2.0 * b * el - a2 * l2;
+  let dDr = -dAr * e2 + 4.0 * a * el;
+  let dDt = -dAt * e2;
+  let safeDelta = select(delta, sign(delta) * max(abs(delta), 1e-7), abs(delta) < 1e-7);
+  let ur = dDr / safeDelta - d * dDelta / (safeDelta * safeDelta);
+  let ut = dDt / safeDelta - 2.0 * l2 * c / (s2 * s);
+  return vec2f(ur, ut);
+}
+
+// Exact flow of the polar centrifugal barrier H_c = p_theta^2/2 + L^2/(2 sin^2 theta).
+//
+// In u = cos(theta) the barrier becomes a harmonic oscillator,
+//
+//   (du/dsigma)^2 = 2 E_c (1 - u^2) - L^2,   E_c = p_theta^2/2 + L^2/(2 sin^2 theta),
+//
+// so u(sigma) = A cos(psi0 + omega sigma) with omega = sqrt(2 E_c) and
+// A^2 = 1 - L^2/(2 E_c). The turning latitude theta_turn = acos(A) ~ |L|/sqrt(2 E_c)
+// is therefore resolved exactly instead of being stepped over, and the map stays
+// exact for any step because omega is fixed by the constants of motion.
+//
+// A ray aimed along the image meridian carries |L| <~ 0.06, so its turning point
+// sits a few milliradians off the axis -- closer than one step. A plain Euler
+// kick throws p_theta across that wall and theta runs away past the axis, which
+// drew a bright line down the middle of the frame.
+fn polarBarrier(state: ptr<function, RayState>, h: f32) {
+  let l = (*state).angularMomentum;
+  let s = safeSin((*state).theta);
+  let u0 = cos((*state).theta);
+  let energy = 0.5 * (*state).ptheta * (*state).ptheta + 0.5 * l * l / (s * s);
+  if !(energy > 0.0) { return; }
+  let omega = sqrt(2.0 * energy);
+  // k² = L²/(2E_c) and A² = 1 − k². Both are needed and they are not
+  // interchangeable: A² → 0 is the exactly equatorial ray, k² → 0 the exactly
+  // meridional one.
+  let k2 = l * l / (2.0 * energy);
+  let amplitude2 = 1.0 - k2;
+  if !(amplitude2 > 1e-14) {
+    // Exactly equatorial: u == 0 and the ray never leaves the plane, so the only
+    // azimuthal motion left in this sector is L / sin^2(theta) = L.
+    (*state).theta = PI * 0.5;
+    (*state).ptheta = 0.0;
+    (*state).phi = wrapAngle((*state).phi + l * h);
+    return;
+  }
+  let amplitude = sqrt(amplitude2);
+  let cosPsi = clamp(u0 / amplitude, -1.0, 1.0);
+  let sinPsi = clamp(s * (*state).ptheta / (amplitude * omega), -1.0, 1.0);
+  let phase = omega * h;
+  let cosPhase = cos(phase);
+  let sinPhase = sin(phase);
+  let nextCos = cosPsi * cosPhase - sinPsi * sinPhase;
+  let nextSin = sinPsi * cosPhase + cosPsi * sinPhase;
+  let u1 = amplitude * nextCos;
+  // sin^2(theta) = 1 - u^2 = A^2 sin^2(psi) + k^2, with A^2 = 1 - k^2. Written
+  // this way it stays well conditioned for meridional rays, where 1 - u1*u1 would
+  // subtract two numbers that are both ~1. theta then follows from atan2 instead
+  // of acos, which keeps full precision near the equatorial plane where acos has
+  // its worst relative error.
+  let sinTheta = sqrt(max(amplitude2 * nextSin * nextSin + k2, 0.0));
+  (*state).theta = atan2(sinTheta, u1);
+  (*state).ptheta = select(0.0, amplitude * omega * nextSin / sinTheta, sinTheta > 1e-9);
+  // Azimuth advance belonging to this sector, integrated in closed form.
+  //
+  //   dphi/dsigma = L / sin^2(theta),  u = A cos(psi),  psi = psi0 + omega sigma,
+  //
+  // and with k = omega/|L| the antiderivative of the polar part is
+  // angle(psi) = atan2(k sin psi, cos psi), because
+  //
+  //   d angle/d psi = k / (cos^2 psi + k^2 sin^2 psi)
+  //                 = (L/omega) k^2 / (cos^2 + k^2 sin^2),
+  //
+  // so the closed form reproduces L / sin^2(theta) exactly.
+  //
+  // This cannot be left to the trapezoidal rule used for the frame dragging: for
+  // a near-meridional ray |L| is ~1e-4, the pole is a few milliradians away and
+  // the rate L / sin^2(theta) reaches thousands, so the two ends of a step straddle
+  // a spike the integrator never sees. Neighbouring pixels then picked up azimuths
+  // that differed by an arbitrary amount, and the escape direction jumped along the
+  // image meridian -- the bright line down the middle of the frame.
+  //
+  // The difference is taken modulo 2*PI rather than by counting how many times psi
+  // crossed PI. Reconstructing the branch explicitly is unstable exactly where it
+  // matters: a meridional ray turns at psi = PI, so its steps land right on the
+  // branch cut and the count flips by one at random in float32. A single step
+  // advances the azimuth by far less than PI, so folding the difference into
+  // (-PI, PI] recovers the same continuous quantity without ever asking which
+  // branch it is on.
+  let start = atan2(sinPsi, cosPsi);
+  let end = start + phase;
+  if abs(l) > 1.0e-6 {
+    let k = omega / abs(l);
+    let sweep = wrapAngle(atan2(k * sin(end), cos(end)) - atan2(k * sinPsi, cosPsi));
+    (*state).phi += select(-sweep, sweep, l > 0.0);
+  } else {
+    // |L| = 0 is the limit in which the ray passes exactly through the axis: in
+    // Boyer-Lindquist coordinates theta stops at the pole, so continuing the
+    // geodesic on the other side is the same as advancing phi by PI.
+    if floor((start + PI) / TAU) != floor((end + PI) / TAU) {
+      (*state).phi += PI;
+    }
+  }
+  (*state).phi = wrapAngle((*state).phi);
+}
+
+// Kick from the smooth part of the potential. Writing
+//
+//   U = U_r(r) + a^2 E^2 sin^2 theta + L^2/sin^2 theta,
+//
+// the barrier is integrated exactly above, so only dU_r/dr and
+// d(a^2 E^2 sin^2 theta)/dtheta remain. Both carry the 1/2 of
+// K = (Delta p_r^2 + p_theta^2 + U)/2 over the duration tau.
+fn potentialKick(state: ptr<function, RayState>, tau: f32) {
+  let gradient = potentialGradient((*state).r, (*state).theta,
+                                   (*state).energy, (*state).angularMomentum);
+  (*state).pr -= 0.5 * tau * gradient.x;
+  let a = u.hole.x;
+  let s = safeSin((*state).theta);
+  let c = cos((*state).theta);
+  let e = (*state).energy;
+  (*state).ptheta -= tau * a * a * e * e * s * c;
+}
+
+// V(h) = e^{h/2 T} e^{h U} e^{h/2 T}: Strang splitting of the (r, theta) potential
+// flow, where T is the polar barrier (exact) and U everything else. Symmetric,
+// hence second order, and each factor is a symplectic map.
+fn potentialStage(state: ptr<function, RayState>, h: f32) {
+  polarBarrier(state, 0.5 * h);
+  potentialKick(state, h);
+  polarBarrier(state, 0.5 * h);
+}
+
+fn delta(r: f32) -> f32 {
+  let a = u.hole.x;
+  let q = u.hole.y;
+  return r * r - 2.0 * r + a * a + q * q;
+}
+
+// First symplectic Euler map: momentum is implicit, coordinate follows it.
+fn radialEulerA(state: ptr<function, RayState>, h: f32) -> bool {
+  let r0 = (*state).r;
+  let p0 = (*state).pr;
+  let discriminant = 1.0 + 2.0 * h * 2.0 * (r0 - 1.0) * p0;
+  if discriminant <= 0.0 { return false; }
+  let p1 = 2.0 * p0 / (1.0 + sqrt(discriminant));
+  (*state).pr = p1;
+  (*state).r = r0 + h * delta(r0) * p1;
+  return true;
+}
+
+// Its exact adjoint: coordinate is implicit, momentum is evaluated there.
+// h*p0*r1^2 - (1 + 2*h*p0)*r1 + (r0 + h*p0*(a^2 + q^2)) = 0 is a quadratic in
+// r1 because delta is a parabola, so it is solved in closed form. An iterative
+// solve wanders once h*p0*r dominates at large r, which is exactly where a
+// camera ray spends most of its steps.
+fn radialEulerB(state: ptr<function, RayState>, h: f32) -> bool {
+  let r0 = (*state).r;
+  let p0 = (*state).pr;
+  let quadratic = h * p0;
+  let linear = -(1.0 + 2.0 * quadratic);
+  let constant = r0 + quadratic * (u.hole.x * u.hole.x + u.hole.y * u.hole.y);
+  var r1: f32;
+  if abs(quadratic) < 1e-12 {
+    r1 = -constant / linear;
+  } else {
+    let discriminant = linear * linear - 4.0 * quadratic * constant;
+    if discriminant < 0.0 { return false; }
+    let root = sqrt(discriminant);
+    let candidateA = (-linear + root) / (2.0 * quadratic);
+    let candidateB = (-linear - root) / (2.0 * quadratic);
+    r1 = select(candidateB, candidateA, abs(candidateA - r0) <= abs(candidateB - r0));
+  }
+  if !finite(r1) || r1 <= 0.0 { return false; }
+  (*state).r = r1;
+  (*state).pr = p0 - h * (r1 - 1.0) * p0 * p0;
+  return true;
+}
+
+// Azimuthal rate of the frame-dragging term only. The polar term L / sin^2(theta)
+// is integrated in closed form inside polarBarrier(); keeping it here as well
+// would double-count it and, worse, would integrate it with a rule that cannot
+// resolve the spike near the axis.
+fn phiRate(state: RayState) -> f32 {
+  let a = u.hole.x;
+  let q = u.hole.y;
+  let d = delta(state.r);
+  let b = a * (2.0 * state.r - q * q);
+  let safeD = select(d, sign(d) * max(abs(d), 1e-7), abs(d) < 1e-7);
+  return (b * state.energy - a * a * state.angularMomentum) / safeD;
+}
+
+fn diskTemperature(radius: f32) -> f32 {
+  let count = arrayLength(&diskTable);
+  if count < 2u { return 0.0; }
+  let rIn = diskTable[0].x;
+  let rOut = diskTable[count - 1u].x;
+  let fraction = clamp(log(max(radius, rIn) / rIn) / log(rOut / rIn), 0.0, 1.0);
+  let position = fraction * f32(count - 1u);
+  let lower = u32(floor(position));
+  let upper = min(lower + 1u, count - 1u);
+  return mix(diskTable[lower].y, diskTable[upper].y, fract(position));
+}
+
+fn blackbody(temperature: f32) -> vec4f {
+  let t = max(temperature, 0.0);
+  let count = arrayLength(&blackbodyTable);
+  let index = clamp(t / BLACKBODY_MAX_T, 0.0, 1.0) * f32(count - 1u);
+  let lower = u32(floor(index));
+  let upper = min(lower + 1u, count - 1u);
+  let chromaticity = mix(blackbodyTable[lower].xyz, blackbodyTable[upper].xyz, fract(index));
+  // Stefan–Boltzmann scaling restores the radiance omitted by chromaticity LUT.
+  let bolometric = pow(t / BLACKBODY_MAX_T, 4.0);
+  return vec4f(chromaticity * bolometric, 1.0);
+}
+
+fn circularEmitter(radius: f32, spin: f32) -> vec4f {
+  // Returns E, L, u^t, u^phi for the circular orbit co-rotating with spin.
+  let q = u.hole.y;
+  let s = 2.0 * radius - q * q;
+  let gtt = -1.0 + 2.0 / radius - q * q / (radius * radius);
+  let gtphi = -spin * s / (radius * radius);
+  let gphiphi = radius * radius + spin * spin + spin * spin * s / (radius * radius);
+  let dgtt = 2.0 * (q * q - radius) / (radius * radius * radius);
+  let dgtphi = 2.0 * spin * (radius - q * q) / (radius * radius * radius);
+  let dgphiphi = 2.0 * (radius - spin * spin * (radius - q * q) / (radius * radius));
+  let direction = select(-1.0, 1.0, spin >= 0.0);
+  let omega = (-dgtphi + direction * sqrt(max(dgtphi * dgtphi - dgtt * dgphiphi, 0.0))) / dgphiphi;
+  let norm = sqrt(max(-gtt - 2.0 * omega * gtphi - gphiphi * omega * omega, 1e-8));
+  let ut = 1.0 / norm;
+  let energy = -(gtt + omega * gtphi) * ut;
+  let angularMomentum = (gtphi + omega * gphiphi) * ut;
+  return vec4f(energy, angularMomentum, ut, omega * ut);
+}
+
+fn sampleDisk(state: RayState) -> vec3f {
+  if u.disk.z < 0.5 || state.r < u.disk.x || state.r > u.disk.y { return vec3f(0.0); }
+  let emitter = circularEmitter(state.r, u.hole.x);
+  let emittedFrequency = state.energy * emitter.z - state.angularMomentum * emitter.w;
+  if emittedFrequency <= 1e-7 { return vec3f(0.0); }
+  let g = clamp(state.energy / emittedFrequency, 0.025, 20.0);
+  let restTemperature = diskTemperature(state.r) * u.render.y;
+  let observedTemperature = g * restTemperature;
+  return blackbody(observedTemperature).xyz * (g * g * g * u.disk.w);
+}
+
+// The disk is optically thick, so a ray terminates at the first crossing of the
+// equatorial plane inside the annulus. Accumulating every crossing instead made
+// a grazing ray re-sample the same annulus dozens of times and produced a dotted
+// vertical band through the shadow: near-meridional rays oscillate about the
+// plane, and each pass added a whole surface brightness.
+fn firstDiskHit(before: RayState, after: RayState) -> vec4f {
+  if u.disk.z < 0.5 { return vec4f(0.0); }
+  let z0 = cos(before.theta);
+  let z1 = cos(after.theta);
+  // A crossing needs a sign change with a non-negligible plane-parallel step.
+  // Grazing rays can flip the sign while barely moving in z, and accepting those
+  // produced coincident hits on the same annulus.
+  if z0 * z1 > 0.0 || abs(z0 - z1) < 1e-6 { return vec4f(0.0); }
+  let t = clamp(z0 / (z0 - z1), 0.0, 1.0);
+  var hit = before;
+  hit.r = mix(before.r, after.r, t);
+  hit.theta = mix(before.theta, after.theta, t);
+  hit.pr = mix(before.pr, after.pr, t);
+  hit.ptheta = mix(before.ptheta, after.ptheta, t);
+  if hit.r < u.disk.x || hit.r > u.disk.y { return vec4f(0.0); }
+  return vec4f(sampleDisk(hit), 1.0);
+}
+
+// The exact barrier map is one big jump in theta, so it is applied in POLAR_SLICES
+// pieces purely to give the equatorial-plane crossing test a chance to fire. The
+// composition of exact flows is still the exact flow, so this changes nothing
+// numerically -- only how finely the disk intersection is bracketed.
+const POLAR_SLICES: i32 = 4;
+
+fn polarBarrierWithDisk(state: ptr<function, RayState>, h: f32,
+                        radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) {
+  let slice = h / f32(POLAR_SLICES);
+  for (var index = 0; index < POLAR_SLICES; index = index + 1) {
+    let before = *state;
+    polarBarrier(state, slice);
+    if *opaque > 0.5 { return; }
+    let hit = firstDiskHit(before, *state);
+    if hit.w > 0.5 {
+      *radiance += hit.xyz;
+      *opaque = 1.0;
+      return;
+    }
+  }
+}
+
+// V(h) = e^{h/2 T} e^{h U} e^{h/2 T}, split so the disk can be tested throughout.
+fn potentialStageWithDisk(state: ptr<function, RayState>, h: f32,
+                          radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) {
+  polarBarrierWithDisk(state, 0.5 * h, radiance, opaque);
+  if *opaque > 0.5 { return; }
+  potentialKick(state, h);
+  polarBarrierWithDisk(state, 0.5 * h, radiance, opaque);
+}
+
+// Returns 0 = advanced, 1 = absorbed by the disk, 2 = implicit radial solve failed.
+fn transformedStep(state: ptr<function, RayState>, h: f32,
+                   radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) -> i32 {
+  // V(h/2) S_R(h) V(h/2), with S_R = EulerA(h/2) then EulerB(h/2).
+  potentialStageWithDisk(state, 0.5 * h, radiance, opaque);
+  if *opaque > 0.5 { return 1; }
+  if !radialEulerA(state, 0.5 * h) { return 2; }
+  if !radialEulerB(state, 0.5 * h) { return 2; }
+  potentialStageWithDisk(state, 0.5 * h, radiance, opaque);
+  if *opaque > 0.5 { return 1; }
+  return 0;
+}
+
+/**
+ * True only for finite values. Chrome's WGSL front end rejects isNan()/isInf(),
+ * so NaN and infinity are detected arithmetically: a NaN comparison is always
+ * false and an infinity fails every finite bound. The bound itself is far above
+ * any legitimate radius or momentum in these coordinates.
+ */
+fn finite(value: f32) -> bool {
+  return abs(value) < 1.0e30;
+}
+
+fn hash21(p: vec2f) -> f32 {
+  return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453123);
+}
+
+fn hash22(p: vec2f) -> vec2f {
+  return fract(sin(vec2f(dot(p, vec2f(127.1, 311.7)), dot(p, vec2f(269.5, 183.3)))) * 43758.5453);
+}
+
+fn cubeFace(direction: vec3f) -> vec2f {
+  let a = abs(direction);
+  if a.x > a.y && a.x > a.z {
+    return vec2f(direction.y / a.x, direction.z / a.x) + vec2f(sign(direction.x) * 17.0, 3.0);
+  }
+  if a.y > a.z {
+    return vec2f(direction.x / a.y, direction.z / a.y) + vec2f(7.0, sign(direction.y) * 13.0);
+  }
+  return vec2f(direction.x / a.z, direction.y / a.z) + vec2f(3.0, sign(direction.z) * 19.0);
+}
+
+fn starLayer(direction: vec3f, scale: f32, threshold: f32) -> vec3f {
+  let p = cubeFace(direction) * scale;
+  let cell = floor(p);
+  let random = hash22(cell);
+  let existence = hash21(cell + 41.7);
+  if existence < threshold { return vec3f(0.0); }
+  let delta = fract(p) - (0.15 + random * 0.7);
+  let d2 = dot(delta, delta);
+  let core = exp(-d2 * 480.0) + 0.025 * exp(-d2 * 42.0);
+  let temperature = mix(3200.0, 12500.0, random.x);
+  return blackbody(temperature).xyz * pow(BLACKBODY_MAX_T / temperature, 4.0) * core * (0.2 + 3.0 * pow(existence, 18.0));
+}
+
+fn background(direction: vec3f) -> vec3f {
+  let stars = starLayer(direction, 155.0, 0.965) + starLayer(direction, 330.0, 0.985);
+  if u.sky.z > 0.5 {
+    // Equirectangular plate, linearised by the sRGB texture format. The plate
+    // already contains field stars, so the procedural layer is heavily reduced
+    // instead of being dropped: a few crisp points recover the sub-pixel stars
+    // that a 2048-wide plate smears away.
+    let dir = normalize(direction);
+    let latitude = asin(clamp(dir.z, -1.0, 1.0));
+    let turn = fract((atan2(dir.y, dir.x) + u.sky.y) / (2.0 * PI));
+    let uv = vec2f(turn, 0.5 - latitude / PI);
+    let plate = textureSampleLevel(skyTexture, skySampler, uv, 0.0).xyz;
+    return plate * u.sky.x + stars * 0.1;
+  }
+  // A very faint large-scale sky floor; all structure still comes from lensed rays.
+  return stars + vec3f(0.0007, 0.0011, 0.0021);
+}
+
+fn outgoingDirection(state: RayState) -> vec3f {
+  let s = safeSin(state.theta);
+  let c = cos(state.theta);
+  let er = vec3f(s * cos(state.phi), s * sin(state.phi), c);
+  let et = vec3f(c * cos(state.phi), c * sin(state.phi), -s);
+  let ep = vec3f(-sin(state.phi), cos(state.phi), 0.0);
+  return normalize(er * state.pr + et * (state.ptheta / state.r) +
+                   ep * (state.angularMomentum / (state.r * s)));
+}
+
+@vertex
+fn vertexMain(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+  var positions = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(positions[index], 0.0, 1.0);
+}
+
+@fragment
+fn fragmentMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  var state = makeRay(position.xy);
+  var radiance = vec3f(0.0);
+  var escaped = false;
+  var captured = false;
+  var failed = false;
+  let h = abs(u.pan.z);
+  let maxSteps = i32(u.pan.w);
+  let horizon = u.hole.z;
+  let escapeRadius = u.hole.w;
+
+  let subSteps = max(1, i32(u.render.w));
+  let subH = h / f32(subSteps);
+  var stepsTaken = 0;
+  var opaque = 0.0;
+
+  for (var step = 0; step < maxSteps; step++) {
+    stepsTaken = step + 1;
+    let oldPhiRate = phiRate(state);
+    for (var subStep = 0; subStep < subSteps; subStep++) {
+      let status = transformedStep(&state, subH, &radiance, &opaque);
+      if status == 1 { break; }
+      if status == 2 { failed = true; break; }
+    }
+    if opaque > 0.5 { break; }
+    if failed {
+      // The implicit radial solve degenerates as Delta -> 0. An inward ray that
+      // dies just outside the horizon is captured, not a numerical failure.
+      if state.pr < 0.0 && state.r <= horizon * 1.1 { failed = false; captured = true; }
+      break;
+    }
+    state.phi = wrapAngle(state.phi + h * 0.5 * (oldPhiRate + phiRate(state)));
+    if state.r <= horizon { captured = true; break; }
+    if !finite(state.r) || !finite(state.theta) { failed = true; break; }
+    if state.r > escapeRadius && state.pr > 0.0 {
+      escaped = true;
+      break;
+    }
+  }
+
+  if opaque < 0.5 && escaped {
+    radiance += background(outgoingDirection(state));
+  }
+  if opaque < 0.5 && failed {
+    // Visible numerical failure instead of silently calling it a black-hole hit.
+    radiance += vec3f(0.035, 0.0, 0.055);
+  }
+  // One in four pixels reports, which keeps the atomic traffic off the critical path.
+  let pixelIndex = u32(position.x) + u32(position.y) * u32(u.resolution.x);
+  if ((pixelIndex & 3u) == 0u) {
+    atomicAdd(&statistics[0], select(0u, 1u, escaped));
+    atomicAdd(&statistics[1], select(0u, 1u, captured));
+    atomicAdd(&statistics[2], select(0u, 1u, failed));
+    atomicAdd(&statistics[3], u32(stepsTaken));
+    atomicAdd(&statistics[4], 1u);
+  }
+  // Blend this jittered sample into the running average. render.z is 1 for the
+  // first sample of a view and 1/(n+1) afterwards, so the accumulator holds the
+  // mean of n+1 sub-pixel samples.
+  let previous = textureLoad(previousFrame, vec2i(position.xy), 0).xyz;
+  let weight = u.render.z;
+  return vec4f(mix(previous, radiance, weight), 1.0);
+}

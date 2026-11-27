@@ -1,0 +1,13 @@
+# Node.JS
+node_modules/
+dist/
+playwright-report/
+.vite/
+*.local
+
+# Tests
+test-results/
+
+# GraphFlow Cache
+/.graphflow-cache
+/graphflow-out

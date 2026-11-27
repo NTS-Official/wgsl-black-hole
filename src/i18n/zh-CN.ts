@@ -1,0 +1,141 @@
+/**
+ * Simplified Chinese message catalogue.
+ *
+ * Every user-visible string in the interface lives here. Nothing outside this
+ * directory may hard-code display text: the interface applies the catalogue to
+ * the static markup in `index.html` through `data-i18n` attributes, and the
+ * parameter table in `src/ui/controls.ts` references keys instead of labels.
+ * Adding a language therefore means adding a sibling catalogue, not editing
+ * markup or component code.
+ */
+export const zhCN = {
+  'app.title': '奇点观测站 · 相对论黑洞',
+  'app.description': '基于 WebGPU 的 Kerr–Newman 黑洞相对论光线追踪观测台。调节时空、吸积盘与观察参数，探索弯曲时空中的光。',
+
+  'brand.eyebrow': 'RELATIVISTIC OBSERVATORY / 01',
+  'brand.title': '奇点观测站',
+  'brand.subtitle': '事件视界之外，光仍有迹可循',
+
+  'status.loading': '初始化时空',
+  'status.ready': '实时观测',
+  'status.error': '渲染离线',
+
+  'panel.eyebrow': 'OBSERVATION CONTROL',
+  'panel.title': '观测参数',
+  'panel.index': '01—05',
+  'panel.toggle': '观测参数',
+
+  'section.hole': '黑洞时空',
+  'section.hole.unit': 'G = c = 1',
+  'section.disk': '吸积盘',
+  'section.disk.unit': '光学厚',
+  'section.background': '星空背景',
+  'section.background.unit': '独立亮度',
+  'section.observer': '观察者',
+  'section.observer.unit': '局部静态标架',
+  'section.quality': '积分质量',
+  'section.quality.unit': '二阶辛分裂',
+
+  'control.massSolar': '质量',
+  'control.massSolar.hint': '对数调节 · 决定物理时间尺度',
+  'control.spin': '无量纲自旋 a/M',
+  'control.spin.hint': '负值反转自旋方向',
+  'control.charge': '无量纲电荷 |Q|/M',
+  'control.charge.hint': '保持亚极端时空',
+  'control.diskEnabled': '显示吸积盘',
+  'control.diskEnabled.hint': '首次赤道穿越终止光线并发射',
+  'control.innerIscoFactor': '内缘 / 顺行 ISCO',
+  'control.innerIscoFactor.hint': '半径不低于当前 ISCO',
+  'control.outerRadius': '外缘半径',
+  'control.accretionRate': '静止系吸积率',
+  'control.accretionRate.hint': '对数调节',
+  'control.temperatureScale': '色温倍率',
+  'control.diskBrightness': '辐射亮度',
+  'control.backgroundBrightness': '背景亮度',
+  'control.backgroundBrightness.hint': '只影响天球底图，不影响吸积盘',
+  'control.backgroundRotation': '背景方位',
+  'control.distance': '径向距离',
+  'control.fov': '垂直视场角',
+  'control.inclination': '轨道倾角',
+  'control.yaw': '轨道方位角',
+  'control.stepSize': '固定变换步长 Δσ',
+  'control.stepSize.hint': '不随空间位置自适应',
+  'control.subSteps': '隐式欧拉子步数',
+  'control.subSteps.hint': '隐式 / 伴随隐式半流',
+  'control.maxSteps': '每光线最大步数',
+  'control.renderScale': '内部渲染比例',
+  'control.exposure': '显示曝光',
+
+  'unit.solarMass': 'M☉',
+  'unit.accretionRate': 'M☉/yr',
+  'unit.length': 'M',
+  'unit.degree': '°',
+  'unit.times': '×',
+  'unit.steps': '步',
+  'unit.seconds': 's',
+  'unit.minutes': 'min',
+  'unit.hours': 'h',
+  'unit.days': 'd',
+  'unit.scale.seconds': '{value} s',
+  'unit.scale.minutes': '{value} min',
+  'unit.scale.hours': '{value} h',
+  'unit.scale.days': '{value} d',
+
+  'readout.heading': '物理读数',
+  'readout.telemetry': 'LIVE TELEMETRY',
+  'readout.horizon': '事件视界 r₊',
+  'readout.isco': '顺行 ISCO',
+  'readout.rays': '光子逃逸 / 捕获',
+  'readout.performance': '帧时间 / 帧率',
+  'readout.steps': '平均积分步数',
+  'readout.accumulation': '累积采样',
+  'readout.timeScale': '物理时间尺度 GM/c³',
+  'readout.pending': '等待统计',
+  'readout.waiting': '等待渲染',
+  'readout.empty': '—',
+  'readout.frames': '{count} 帧',
+  'readout.stepsValue': '{count} 步',
+  'readout.performanceValue': '{frameTime} ms · {fps} fps',
+  'readout.raysValue': '{escape}% / {capture}%',
+  'readout.horizonTooltip': '极区静态极限约 {ergosphere} M；无量纲几何单位 M = 1',
+  'readout.diskTooltip': '吸积盘峰值静止温度约 {temperature} K',
+
+  'action.resetCamera': '重置镜头',
+  'action.resetAll': '恢复默认',
+
+  'hint.title': 'NAVIGATION',
+  'hint.drag': '轨道',
+  'hint.rightDrag': '平移',
+  'hint.wheel': '距离',
+  'hint.section': '镜头操作提示',
+  'hint.keyboard': '平移',
+  'hint.keyboardDistance': '距离',
+  'hint.keyboardFov': '视场',
+  'hint.dragKey': '拖动',
+  'hint.rightDragKey': '右键',
+  'hint.wheelKey': '滚轮',
+
+  'model.note': 'KERR–NEWMAN · STRANG / IMPLICIT–ADJOINT EULER · FIXED Δσ',
+  'canvas.label': '黑洞实时光线追踪视图。拖动旋转，滚轮缩放，右键拖动平移；聚焦后可用键盘操作。',
+  'scale.note': '反向零测地线追踪',
+
+  'overlay.loading.title': '正在建立时空',
+  'overlay.loading.detail': '请求 WebGPU 高性能适配器并编译光线追踪管线…',
+  'overlay.ready.title': '时空已就绪',
+  'overlay.error.title': '观测暂时中断',
+  'overlay.eyebrow': 'SPACETIME ENGINE',
+
+  'message.ready': 'WebGPU 实时光线追踪运行中',
+  'message.readyWithDevice': 'WebGPU 光线追踪运行中 · {device}',
+  'message.loading': '正在准备渲染资源…',
+  'message.noWebGPU': '无法初始化 WebGPU。请使用支持 WebGPU 的 Chromium 浏览器。',
+  'message.starting': '请求 WebGPU 适配器并编译光线追踪管线…',
+  'message.deviceLost': 'GPU 设备丢失：{reason}。请刷新页面重新建立时空。',
+  'message.invalidSpacetime': '时空参数无效：{reason}',
+  'message.diskUnavailable': '吸积盘模型不可用：{reason}',
+
+  'error.missingRoot': '根节点 #app 不存在。',
+  'error.missingElement': '界面元素不存在：{selector}',
+} as const;
+
+export type MessageKey = keyof typeof zhCN;

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#05090d" />
+    <meta name="description" content="基于 WebGPU 的 Kerr–Newman 黑洞相对论光线追踪观测台。调节时空、吸积盘与观察参数，探索弯曲时空中的光。" />
+    <title>奇点观测站 · 相对论黑洞</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2305090d'/%3E%3Cellipse cx='32' cy='32' rx='25' ry='9' fill='none' stroke='%23e9b872' stroke-width='4' transform='rotate(-18 32 32)'/%3E%3Ccircle cx='32' cy='32' r='13' fill='%2305090d' stroke='%237bd9d0' stroke-width='2'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="app">
+      <main class="observatory">
+        <canvas id="viewport" tabindex="0" data-i18n-aria="canvas.label"></canvas>
+        <div class="vignette" aria-hidden="true"></div>
+
+        <header class="masthead">
+          <div class="brand-mark" aria-hidden="true"><span></span><i></i></div>
+          <div>
+            <p class="eyebrow" data-i18n="brand.eyebrow"></p>
+            <h1><span class="title" data-i18n="brand.title"></span><span class="subtitle" data-i18n="brand.subtitle"></span></h1>
+          </div>
+        </header>
+
+        <div class="view-meta" aria-hidden="true">
+          <span class="live-dot"></span><span id="view-status" data-i18n="status.loading"></span>
+          <span class="meta-divider"></span> KERR–NEWMAN / WEBGPU
+        </div>
+
+        <button class="panel-toggle" id="panel-toggle" type="button" aria-expanded="false" aria-controls="control-panel">
+          <span data-i18n="panel.toggle"></span><span aria-hidden="true">＋</span>
+        </button>
+
+        <aside class="control-panel" id="control-panel" data-i18n-aria="panel.title">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow" data-i18n="panel.eyebrow"></p>
+              <h2 data-i18n="panel.title"></h2>
+            </div>
+            <span class="panel-index" data-i18n="panel.index"></span>
+          </div>
+
+          <div class="panel-scroll">
+            <details class="control-section" open>
+              <summary>
+                <span><b>01</b> <span data-i18n="section.hole"></span></span>
+                <span class="summary-unit" data-i18n="section.hole.unit"></span>
+              </summary>
+              <div class="section-body" data-section="hole"></div>
+            </details>
+
+            <details class="control-section" open>
+              <summary>
+                <span><b>02</b> <span data-i18n="section.disk"></span></span>
+                <span class="summary-unit" data-i18n="section.disk.unit"></span>
+              </summary>
+              <div class="section-body" data-section="disk"></div>
+            </details>
+
+            <details class="control-section">
+              <summary>
+                <span><b>03</b> <span data-i18n="section.background"></span></span>
+                <span class="summary-unit" data-i18n="section.background.unit"></span>
+              </summary>
+              <div class="section-body" data-section="background"></div>
+            </details>
+
+            <details class="control-section" open>
+              <summary>
+                <span><b>04</b> <span data-i18n="section.observer"></span></span>
+                <span class="summary-unit" data-i18n="section.observer.unit"></span>
+              </summary>
+              <div class="section-body" data-section="observer"></div>
+            </details>
+
+            <details class="control-section">
+              <summary>
+                <span><b>05</b> <span data-i18n="section.quality"></span></span>
+                <span class="summary-unit" data-i18n="section.quality.unit"></span>
+              </summary>
+              <div class="section-body" data-section="quality"></div>
+            </details>
+
+            <section class="readout-section" aria-labelledby="readout-heading">
+              <div class="readout-heading">
+                <h3 id="readout-heading" data-i18n="readout.heading"></h3>
+                <span data-i18n="readout.telemetry"></span>
+              </div>
+              <dl class="readouts">
+                <div><dt data-i18n="readout.horizon"></dt><dd id="readout-horizon">—</dd></div>
+                <div><dt data-i18n="readout.isco"></dt><dd id="readout-isco">—</dd></div>
+                <div><dt data-i18n="readout.rays"></dt><dd id="readout-rays">—</dd></div>
+                <div><dt data-i18n="readout.performance"></dt><dd id="readout-performance">—</dd></div>
+                <div><dt data-i18n="readout.steps"></dt><dd id="readout-steps">—</dd></div>
+                <div><dt data-i18n="readout.accumulation"></dt><dd id="readout-accumulation">—</dd></div>
+                <div><dt data-i18n="readout.timeScale"></dt><dd id="readout-time">—</dd></div>
+              </dl>
+            </section>
+          </div>
+
+          <div class="panel-actions">
+            <button type="button" data-action="reset-camera" data-i18n="action.resetCamera"></button>
+            <button type="button" data-action="reset-all">
+              <span data-i18n="action.resetAll"></span> <span aria-hidden="true">↺</span>
+            </button>
+          </div>
+        </aside>
+
+        <div class="scale-note" aria-hidden="true"><span></span> <span data-i18n="scale.note"></span> <span></span></div>
+
+        <section class="interaction-hint" data-i18n-aria="hint.section">
+          <p class="eyebrow" data-i18n="hint.title"></p>
+          <div>
+            <span><kbd data-i18n="hint.dragKey"></kbd> <span data-i18n="hint.drag"></span></span>
+            <span><kbd data-i18n="hint.rightDragKey"></kbd> <span data-i18n="hint.rightDrag"></span></span>
+            <span><kbd data-i18n="hint.wheelKey"></kbd> <span data-i18n="hint.wheel"></span></span>
+          </div>
+          <p>
+            <kbd>W A S D</kbd> <span data-i18n="hint.keyboard"></span> <i>·</i>
+            <kbd>Q E</kbd> <span data-i18n="hint.keyboardDistance"></span> <i>·</i>
+            <kbd>R F</kbd> <span data-i18n="hint.keyboardFov"></span>
+          </p>
+        </section>
+
+        <div class="model-note" data-i18n="model.note"></div>
+
+        <div id="system-message" class="system-message" role="status" aria-live="polite">
+          <div class="message-orbit" aria-hidden="true"></div>
+          <p class="eyebrow" data-i18n="overlay.eyebrow"></p>
+          <strong id="message-title" data-i18n="overlay.loading.title"></strong>
+          <p id="message-detail" data-i18n="overlay.loading.detail"></p>
+        </div>
+      </main>
+    </div>
+
+    <!-- A slider row is cloned from this template; the shape lives in markup, not in code. -->
+    <template id="parameter-template">
+      <div class="parameter">
+        <div class="parameter-label">
+          <label></label>
+          <output></output>
+        </div>
+        <input type="range" />
+        <small hidden></small>
+      </div>
+    </template>
+
+    <!-- Same for the on/off row used by the disk toggle. -->
+    <template id="switch-template">
+      <div class="switch-row">
+        <div>
+          <label></label>
+          <small></small>
+        </div>
+        <input type="checkbox" role="switch" />
+      </div>
+    </template>
+
+    <noscript>此相对论观测台需要 JavaScript 与支持 WebGPU 的 Chromium 浏览器。</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
