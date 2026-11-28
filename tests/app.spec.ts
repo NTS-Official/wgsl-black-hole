@@ -148,3 +148,97 @@ test('accumulates disk emission once per ray, not once per plane crossing', asyn
   const peak = Math.max(columnMean(centre - 1), columnMean(centre), columnMean(centre + 1));
   expect(peak).toBeLessThan(Math.max(reference * 3, reference + 12));
 });
+
+test('lights up a bipolar jet that the toggle can remove', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#view-status')).toHaveText('实时观测', { timeout: 150_000 });
+
+  // Compare converged frames only: the renderer averages sub-pixel samples, so a
+  // half-filled accumulator would make the difference mostly noise.
+  const settle = async () => {
+    await page.waitForFunction(
+      () => {
+        const text = document.querySelector('#readout-accumulation')?.textContent ?? '';
+        const samples = Number.parseInt(text, 10);
+        return Number.isFinite(samples) && samples >= 200;
+      },
+      undefined,
+      { timeout: 120_000 }
+    );
+  };
+  const resettle = async () => {
+    await page.waitForFunction(
+      () => {
+        const text = document.querySelector('#readout-accumulation')?.textContent ?? '';
+        const samples = Number.parseInt(text, 10);
+        return Number.isFinite(samples) && samples < 40;
+      },
+      undefined,
+      { timeout: 60_000 }
+    );
+    await settle();
+  };
+
+  await settle();
+  const withJet = await frameSample(page);
+  await page.locator('#jet-enabled').uncheck();
+  await resettle();
+  const withoutJet = await frameSample(page);
+
+  const lit = withJet.luminance();
+  const dark = withoutJet.luminance();
+  const delta = (x: number, y: number) => lit[y * withJet.width + x] - dark[y * withoutJet.width + x];
+
+  const width = withJet.width;
+  const height = withJet.height;
+  const split = Math.round(height * 0.5);
+  // The control panel is drawn over the right of the canvas, so comparing the
+  // full frame would mostly measure its antialiasing. Only the unobstructed part
+  // of the viewport carries scene pixels.
+  const viewRight = Math.round(width * 0.72);
+
+  // The camera looks at the disk almost edge-on, so the approaching jet projects
+  // into the upper half of the frame and the receding one is hidden behind the
+  // disk. Requiring the added light to live above the shadow is what separates a
+  // collimated outflow from a halo around the hole.
+  let above = 0;
+  let below = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < viewRight; x += 1) {
+      const change = Math.max(delta(x, y), 0);
+      if (y < split) above += change;
+      else below += change;
+    }
+  }
+  expect(above).toBeGreaterThan(2000);
+  expect(above).toBeGreaterThan(Math.max(below * 8, 2000));
+
+  // The beam is narrow: its brightest column must carry a real share of the added
+  // signal and sit near the projected spin axis, otherwise the jet would read as
+  // a uniform veil rather than a jet.
+  let best = 0;
+  let bestColumn = 0;
+  for (let x = 0; x < viewRight; x += 1) {
+    let column = 0;
+    for (let y = 0; y < split; y += 1) column += Math.max(delta(x, y), 0);
+    if (column > best) {
+      best = column;
+      bestColumn = x;
+    }
+  }
+  expect(best).toBeGreaterThan(above * 0.02);
+  expect(Math.abs(bestColumn - width * 0.5)).toBeLessThan(width * 0.12);
+
+  // Turning the outflow off must leave the rest of the scene alone: the disk and
+  // shadow stay put, so the change is a small fraction of the frame's brightness.
+  let total = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < viewRight; x += 1) total += Math.abs(delta(x, y));
+  }
+  expect(total / (viewRight * height)).toBeLessThan(1);
+
+  await page.locator('#jet-enabled').check();
+  await resettle();
+  const rearmed = await frameSample(page);
+  expect(rearmed.mean).toBeGreaterThan(withoutJet.mean);
+});

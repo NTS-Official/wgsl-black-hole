@@ -14,13 +14,20 @@
         <canvas id="viewport" tabindex="0" data-i18n-aria="canvas.label"></canvas>
         <div class="vignette" aria-hidden="true"></div>
 
-        <header class="masthead">
-          <div class="brand-mark" aria-hidden="true"><span></span><i></i></div>
-          <div>
-            <p class="eyebrow" data-i18n="brand.eyebrow"></p>
-            <h1><span class="title" data-i18n="brand.title"></span><span class="subtitle" data-i18n="brand.subtitle"></span></h1>
+        <div class="hud-stack">
+          <div class="performance-hud">
+            <span class="performance-fps" id="hud-fps">—</span>
+            <span class="performance-unit" data-i18n="hud.fpsUnit"></span>
           </div>
-        </header>
+
+          <header class="masthead">
+            <div class="brand-mark" aria-hidden="true"><span></span><i></i></div>
+            <div>
+              <p class="eyebrow" data-i18n="brand.eyebrow"></p>
+              <h1><span class="title" data-i18n="brand.title"></span><span class="subtitle" data-i18n="brand.subtitle"></span></h1>
+            </div>
+          </header>
+        </div>
 
         <div class="view-meta" aria-hidden="true">
           <span class="live-dot"></span><span id="view-status" data-i18n="status.loading"></span>
@@ -57,9 +64,17 @@
               <div class="section-body" data-section="disk"></div>
             </details>
 
+            <details class="control-section" open>
+              <summary>
+                <span><b>03</b> <span data-i18n="section.jet"></span></span>
+                <span class="summary-unit" data-i18n="section.jet.unit"></span>
+              </summary>
+              <div class="section-body" data-section="jet"></div>
+            </details>
+
             <details class="control-section">
               <summary>
-                <span><b>03</b> <span data-i18n="section.background"></span></span>
+                <span><b>04</b> <span data-i18n="section.background"></span></span>
                 <span class="summary-unit" data-i18n="section.background.unit"></span>
               </summary>
               <div class="section-body" data-section="background"></div>
@@ -67,7 +82,7 @@
 
             <details class="control-section" open>
               <summary>
-                <span><b>04</b> <span data-i18n="section.observer"></span></span>
+                <span><b>05</b> <span data-i18n="section.observer"></span></span>
                 <span class="summary-unit" data-i18n="section.observer.unit"></span>
               </summary>
               <div class="section-body" data-section="observer"></div>
@@ -75,7 +90,7 @@
 
             <details class="control-section">
               <summary>
-                <span><b>05</b> <span data-i18n="section.quality"></span></span>
+                <span><b>06</b> <span data-i18n="section.quality"></span></span>
                 <span class="summary-unit" data-i18n="section.quality.unit"></span>
               </summary>
               <div class="section-body" data-section="quality"></div>
@@ -93,6 +108,7 @@
                 <div><dt data-i18n="readout.performance"></dt><dd id="readout-performance">—</dd></div>
                 <div><dt data-i18n="readout.steps"></dt><dd id="readout-steps">—</dd></div>
                 <div><dt data-i18n="readout.accumulation"></dt><dd id="readout-accumulation">—</dd></div>
+                <div><dt data-i18n="readout.device"></dt><dd id="readout-device">—</dd></div>
                 <div><dt data-i18n="readout.timeScale"></dt><dd id="readout-time">—</dd></div>
               </dl>
             </section>

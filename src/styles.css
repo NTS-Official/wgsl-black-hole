@@ -28,7 +28,11 @@ button { -webkit-tap-highlight-color: transparent; }
 #viewport:focus-visible { outline-offset: -4px; }
 .vignette { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(180deg, rgba(2, 6, 9, .54), transparent 22%, transparent 70%, rgba(2, 6, 9, .72)), linear-gradient(90deg, rgba(2, 6, 9, .2), transparent 24%, transparent 68%, rgba(2, 6, 9, .38)); }
 
-.masthead { position: absolute; top: max(30px, env(safe-area-inset-top)); left: max(34px, env(safe-area-inset-left)); display: flex; align-items: center; gap: 16px; pointer-events: none; }
+.hud-stack { position: absolute; top: max(30px, env(safe-area-inset-top)); left: max(34px, env(safe-area-inset-left)); display: flex; flex-direction: column; align-items: flex-start; gap: 18px; pointer-events: none; }
+.performance-hud { display: flex; align-items: baseline; gap: 7px; font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+.performance-fps { font-size: 18px; font-weight: 500; line-height: 1; letter-spacing: .02em; color: #eef2f1; font-variant-numeric: tabular-nums; }
+.performance-unit { font-size: 18px; font-weight: 400; line-height: 1; letter-spacing: .06em; color: var(--muted); }
+.masthead { display: flex; align-items: center; gap: 16px; }
 .brand-mark { position: relative; width: 43px; height: 43px; border: 1px solid rgba(137, 201, 196, .32); border-radius: 50%; }
 .brand-mark::before, .brand-mark::after { content: ""; position: absolute; inset: 7px; border: 1px solid rgba(137, 201, 196, .5); border-radius: 50%; transform: rotate(-25deg) scaleY(.4); }
 .brand-mark::after { inset: 14px; background: var(--cyan); border: none; box-shadow: 0 0 13px rgba(137, 201, 196, .6); transform: none; }
@@ -127,14 +131,15 @@ kbd { display: inline-block; font: 8px/1.4 "SFMono-Regular", Consolas, monospace
 @media (max-width: 1050px) {
   .view-meta { display: none; }
   .control-panel { width: 306px; right: 16px; top: 16px; bottom: 16px; }
-  .masthead { left: 24px; top: 26px; }
+  .hud-stack { left: 24px; top: 26px; }
   .interaction-hint { left: 24px; bottom: 27px; }
   .model-note { display: none; }
   .scale-note { left: 24px; }
 }
 
 @media (max-width: 760px) {
-  .masthead { top: max(20px, env(safe-area-inset-top)); left: max(19px, env(safe-area-inset-left)); gap: 11px; }
+  .hud-stack { top: max(20px, env(safe-area-inset-top)); left: max(19px, env(safe-area-inset-left)); gap: 13px; }
+  .masthead { gap: 11px; }
   .brand-mark { width: 33px; height: 33px; }
   .brand-mark::after { inset: 11px; }
   .brand-mark::before { inset: 5px; }

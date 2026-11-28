@@ -18,6 +18,21 @@ export interface DiskParameters {
   brightness: number;
 }
 
+export interface JetParameters {
+  /**
+   * The jet is a second, optically thin emitting region: a ballistic outflow
+   * along the spin axis. It is prescribed rather than solved, so it is switched
+   * independently of the disk.
+   */
+  enabled: boolean;
+  /** Multiplier on the jet's synchrotron emissivity. */
+  power: number;
+  /** Half-opening angle of the conical outflow, in radians. */
+  openingAngle: number;
+  /** Terminal bulk Lorentz factor of the flow. */
+  lorentzFactor: number;
+}
+
 export interface BackgroundParameters {
   /**
    * Independent multiplier on the sky panorama. The background is a photographic
@@ -56,6 +71,7 @@ export interface QualityParameters {
 export interface AppParameters {
   blackHole: BlackHoleParameters;
   disk: DiskParameters;
+  jet: JetParameters;
   background: BackgroundParameters;
   camera: CameraParameters;
   quality: QualityParameters;
@@ -70,6 +86,12 @@ export const DEFAULT_PARAMETERS: AppParameters = {
     accretionRate: 2e-5,
     temperatureScale: 1,
     brightness: 1,
+  },
+  jet: {
+    enabled: true,
+    power: 0.55,
+    openingAngle: 0.11,
+    lorentzFactor: 6,
   },
   background: {
     brightness: 0.32,

@@ -22,7 +22,7 @@ export interface RendererStats {
 const STATS_BYTES = 32;
 const STATS_WINDOW = 8;
 /** resolution/jitter plus ten vec4f slots, each 16 bytes. */
-const UNIFORM_BYTES = 176;
+const UNIFORM_BYTES = 192;
 /** exposure plus three unused floats: the vec3f padding aligns the block to 32 bytes. */
 const TONE_UNIFORM_BYTES = 32;
 /**
@@ -425,12 +425,13 @@ export class BlackHoleRenderer {
 
 /** Everything that changes the traced image; exposure is applied after accumulation. */
 function sceneKeyOf(parameters: AppParameters, innerRadius: number, width: number, height: number): string {
-  const { camera, blackHole, disk, background, quality } = parameters;
+  const { camera, blackHole, disk, jet, background, quality } = parameters;
   return [
     width, height, innerRadius,
     camera.distance, camera.fov, camera.yaw, camera.inclination, camera.panX, camera.panY,
     blackHole.spin, blackHole.charge,
     disk.outerRadius, disk.enabled ? 1 : 0, disk.brightness, disk.temperatureScale,
+    jet.enabled ? 1 : 0, jet.power, jet.openingAngle, jet.lorentzFactor,
     background.brightness, background.rotation,
     quality.stepSize, quality.maxSteps, quality.subSteps,
   ].join('|');
@@ -445,7 +446,7 @@ function createUniforms(
   sampleIndex: number,
   skyLoaded: boolean,
 ): Float32Array<ArrayBuffer> {
-  const { camera, blackHole, disk, background, quality } = parameters;
+  const { camera, blackHole, disk, jet, background, quality } = parameters;
   const origin = spherical(camera.distance, camera.inclination, camera.yaw);
   let forward = normalize(origin.map((v) => -v));
   const upHint: Vec3 = Math.abs(forward[2]) > 0.98 ? [0, 1, 0] : [0, 0, 1];
@@ -461,13 +462,16 @@ function createUniforms(
   right = yawedRight;
   const discriminant = Math.max(0, 1 - blackHole.spin ** 2 - blackHole.charge ** 2);
   const horizon = 1 + Math.sqrt(discriminant);
-  const values: Float32Array<ArrayBuffer> = new Float32Array(44);
+  const values: Float32Array<ArrayBuffer> = new Float32Array(48);
   const vectors: number[][] = [
     [width, height, sampleIndex, 0],
     [camera.distance, camera.fov, camera.yaw, camera.inclination],
     [camera.panX, camera.panY, quality.stepSize, quality.maxSteps],
     [blackHole.spin, blackHole.charge, horizon * 1.0001, Math.max(100, camera.distance * 4)],
     [innerRadius, disk.outerRadius, disk.enabled ? 1 : 0, disk.brightness],
+    // jet.x enables the outflow, jet.y scales its emissivity, jet.z is the cone
+    // half opening angle in radians and jet.w the terminal bulk Lorentz factor.
+    [jet.enabled ? 1 : 0, jet.power, jet.openingAngle, jet.lorentzFactor],
     // render.z carries the accumulation blend weight; render.w the sub-step count.
     [1, disk.temperatureScale, blendWeight, quality.subSteps],
     // sky.z says whether the photographic plate replaced the procedural sky.

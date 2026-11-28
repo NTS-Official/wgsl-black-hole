@@ -8,6 +8,9 @@ struct Uniforms {
   pan: vec4f,
   hole: vec4f,
   disk: vec4f,
+  // x flags the outflow on, y is its emissivity multiplier, z the cone half
+  // opening angle and w the terminal bulk Lorentz factor.
+  jet: vec4f,
   render: vec4f,
   // x is the sky brightness, y the panorama rotation, z flags whether the plate
   // loaded, w is unused.
@@ -370,16 +373,23 @@ fn diskTemperature(radius: f32) -> f32 {
   return mix(diskTable[lower].y, diskTable[upper].y, fract(position));
 }
 
-fn blackbody(temperature: f32) -> vec4f {
+// Linear-sRGB chromaticity only, with no Stefan–Boltzmann weighting. Sources that
+// carry their own beaming law (the jet) need the colour without the fourth power
+// of the temperature folded in.
+fn chromaticity(temperature: f32) -> vec3f {
   let t = max(temperature, 0.0);
   let count = arrayLength(&blackbodyTable);
   let index = clamp(t / BLACKBODY_MAX_T, 0.0, 1.0) * f32(count - 1u);
   let lower = u32(floor(index));
   let upper = min(lower + 1u, count - 1u);
-  let chromaticity = mix(blackbodyTable[lower].xyz, blackbodyTable[upper].xyz, fract(index));
+  return mix(blackbodyTable[lower].xyz, blackbodyTable[upper].xyz, fract(index));
+}
+
+fn blackbody(temperature: f32) -> vec4f {
+  let t = max(temperature, 0.0);
   // Stefan–Boltzmann scaling restores the radiance omitted by chromaticity LUT.
   let bolometric = pow(t / BLACKBODY_MAX_T, 4.0);
-  return vec4f(chromaticity * bolometric, 1.0);
+  return vec4f(chromaticity(t) * bolometric, 1.0);
 }
 
 fn circularEmitter(radius: f32, spin: f32) -> vec4f {
@@ -435,12 +445,99 @@ fn firstDiskHit(before: RayState, after: RayState) -> vec4f {
   return vec4f(sampleDisk(hit), 1.0);
 }
 
+// Relativistic jet: an optically thin, ballistic outflow confined to a cone
+// around the spin axis. It is a prescribed emission model, not a solved MHD
+// flow, so it neither absorbs nor scatters: every segment of a ray inside a cone
+// adds dI = j(r) * taper * delta^3 * ds.
+//
+// Both cones flow outward, so the fluid velocity is the local radial direction
+// and the photon's angle to it falls out of the radial momentum of the traced
+// ray. delta = 1/(Gamma (1 - beta cos alpha)) is then the usual Doppler factor
+// between the fluid and the local static observer, and the cube is the
+// nu^-3 invariant of specific intensity that also boosts the disk.
+
+// Emissivity per unit affine length. Calibrated against the sky (mean ~0.2) and
+// the disk so the default power of 0.55 gives a beam of comparable brightness.
+const JET_GAIN: f32 = 0.42;
+// The outflow is truncated at a fixed radius in gravitational units so the beam
+// stays inside the frame, independent of where the escape sphere happens to sit.
+const JET_EXTENT: f32 = 40.0;
+
+fn jetEmission(before: RayState, after: RayState) -> vec3f {
+  if u.jet.x < 0.5 || u.jet.y <= 0.0 { return vec3f(0.0); }
+  let gamma = max(u.jet.w, 1.0);
+  let beta = sqrt(max(1.0 - 1.0 / (gamma * gamma), 0.0));
+  let thetaOpen = clamp(u.jet.z, 0.005, 0.45);
+  // Start the emission outside the photon sphere: inside it every ray plunges
+  // through the coordinate singularity, where the r-term of the line element
+  // below diverges and would smear the shadow into a bright bar.
+  let inner = max(u.hole.z * 1.9, 2.4);
+
+  let radius = 0.5 * (before.r + after.r);
+  if radius < inner || radius > JET_EXTENT { return vec3f(0.0); }
+
+  // Poloidal distance to the nearest cone axis; out of cone means no emission.
+  let axisAngle = 0.5 * (min(before.theta, PI - before.theta) +
+                         min(after.theta, PI - after.theta));
+  if axisAngle > thetaOpen { return vec3f(0.0); }
+  // Concentrate the emission towards the axis. A linear falloff gives a soft fog
+  // that reads as haze rather than a collimated beam, so the profile is squared
+  // into a spine with a much fainter envelope.
+  let across = max(1.0 - axisAngle / thetaOpen, 0.0);
+  let taper = across * across;
+
+  let m = metric(radius, 0.5 * (before.theta + after.theta));
+  let dr = after.r - before.r;
+  let dtheta = after.theta - before.theta;
+  let dphi = wrapAngle(after.phi - before.phi);
+  // delta is floored so the emission measure stays finite as the ray nears the
+  // horizon instead of piling all of its weight into the last few steps.
+  let length2 = m.sigma / max(m.delta, 0.25) * dr * dr +
+                m.sigma * dtheta * dtheta + m.gphiphi * dphi * dphi;
+  let length = sqrt(max(length2, 0.0));
+  if length <= 0.0 { return vec3f(0.0); }
+
+  // Cosine between the fluid velocity and the photon's direction towards the
+  // observer. The traced ray runs backwards, hence the minus sign.
+  let sinTheta = safeSin(before.theta);
+  let radial = before.pr;
+  let polar = before.ptheta / max(before.r, 1e-3);
+  let azimuthal = before.angularMomentum / max(before.r * sinTheta, 1e-3);
+  let norm = sqrt(radial * radial + polar * polar + azimuthal * azimuthal);
+  let cosAlpha = select(0.0, -radial / norm, norm > 1e-9);
+
+  // Real jets are not a single speed: a fast spine is wrapped in a slower,
+  // denser sheath. The emission here is weighted towards the spine, because an
+  // equal share of slow material washes the beam into an almost isotropic fog
+  // and destroys the one-sided brightening that makes a relativistic jet read
+  // as relativistic. The sheath is retained only as a faint envelope.
+  let fast = clamp(1.0 / max(gamma * (1.0 - beta * cosAlpha), 1e-3), 0.05, 4.0);
+  let sheathGamma: f32 = 1.35;
+  let sheathBeta: f32 = 0.5;
+  let slow = clamp(1.0 / max(sheathGamma * (1.0 - sheathBeta * cosAlpha), 1e-3), 0.2, 3.0);
+  let core: f32 = 0.88;
+  let beamed = core * fast * fast * fast + (1.0 - core) * slow * slow * slow;
+
+  let falloff = smoothstep(inner, inner * 2.2, radius) *
+                pow(inner / radius, 1.5) *
+                (1.0 - smoothstep(0.6 * JET_EXTENT, JET_EXTENT, radius));
+  // Fixed jet luminosity: widening the cone spreads the same power over a larger
+  // solid angle, so the emission per unit length has to drop with thetaOpen^2.
+  // Without this the opening-angle slider just scales the whole beam up and
+  // saturates the frame to white.
+  let spreading = pow(clamp(0.11 / thetaOpen, 0.15, 3.0), 2.0);
+  let intensity = JET_GAIN * u.jet.y * falloff * taper * spreading * beamed * length;
+  // Synchrotron emission from a power-law electron population, not a blackbody:
+  // the beam is blue-violet regardless of temperature, and it stays blue even
+  // where the beaming factor dims the counter-jet.
+  return vec3f(0.42, 0.58, 1.0) * intensity;
+}
+
 // The exact barrier map is one big jump in theta, so it is applied in POLAR_SLICES
 // pieces purely to give the equatorial-plane crossing test a chance to fire. The
 // composition of exact flows is still the exact flow, so this changes nothing
 // numerically -- only how finely the disk intersection is bracketed.
 const POLAR_SLICES: i32 = 4;
-
 fn polarBarrierWithDisk(state: ptr<function, RayState>, h: f32,
                         radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) {
   let slice = h / f32(POLAR_SLICES);
@@ -576,7 +673,11 @@ fn fragmentMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
     stepsTaken = step + 1;
     let oldPhiRate = phiRate(state);
     for (var subStep = 0; subStep < subSteps; subStep++) {
+      let previous = state;
       let status = transformedStep(&state, subH, &radiance, &opaque);
+      // The jet is optically thin, so it never terminates the ray: each segment
+      // inside a cone just adds its own emissivity to the running integral.
+      if opaque < 0.5 { radiance += jetEmission(previous, state); }
       if status == 1 { break; }
       if status == 2 { failed = true; break; }
     }

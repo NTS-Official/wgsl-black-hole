@@ -8,7 +8,7 @@ import type { MessageKey } from '../i18n';
  * elements in `index.html`, so structure stays in HTML and every label is a
  * message key resolved by `src/i18n`.
  */
-export type SectionName = 'hole' | 'disk' | 'background' | 'observer' | 'quality';
+export type SectionName = 'hole' | 'disk' | 'jet' | 'background' | 'observer' | 'quality';
 
 /** How a stored parameter value is rendered next to its label. */
 export type ValueUnit = 'mass' | 'accretion' | 'times' | 'degree' | 'length' | 'steps' | 'plain';
@@ -59,6 +59,12 @@ export const SECTIONS: Record<SectionName, ControlDefinition[]> = {
     { kind: 'range', path: 'disk.accretionRate', label: 'control.accretionRate', hint: 'control.accretionRate.hint', min: 1e-9, max: 1e-4, step: 1e-9, logarithmic: true, unit: 'accretion' },
     { kind: 'range', path: 'disk.temperatureScale', label: 'control.temperatureScale', min: 0.4, max: 2, step: 0.01, unit: 'times' },
     { kind: 'range', path: 'disk.brightness', label: 'control.diskBrightness', min: 0, max: 4, step: 0.01, unit: 'times' },
+  ],
+  jet: [
+    { kind: 'switch', id: 'jet-enabled', path: 'jet.enabled', label: 'control.jetEnabled', hint: 'control.jetEnabled.hint' },
+    { kind: 'range', path: 'jet.power', label: 'control.jetPower', hint: 'control.jetPower.hint', min: 0, max: 3, step: 0.01, unit: 'times' },
+    { kind: 'range', path: 'jet.openingAngle', label: 'control.jetOpening', min: 1, max: 25, step: 0.5, sliderScale: RAD, unit: 'degree' },
+    { kind: 'range', path: 'jet.lorentzFactor', label: 'control.jetLorentz', hint: 'control.jetLorentz.hint', min: 1, max: 30, step: 0.1, unit: 'plain' },
   ],
   background: [
     { kind: 'range', path: 'background.brightness', label: 'control.backgroundBrightness', hint: 'control.backgroundBrightness.hint', min: 0, max: 2, step: 0.01, unit: 'times' },

@@ -45,6 +45,8 @@ export type StatusKind = 'loading' | 'ready' | 'error';
 export interface ObservatoryInterface {
   readonly canvas: HTMLCanvasElement;
   updateReadouts: (parameters: AppParameters, readouts?: Readouts) => void;
+  /** Feed the corner FPS HUD; it repaints on its own 333 ms cadence. */
+  updatePerformance: (fps: number) => void;
   /** Reflect camera changes in the UI without emitting onChange. */
   syncParameters: (parameters: AppParameters) => void;
   showMessage: (message: string, kind?: StatusKind) => void;
@@ -82,6 +84,18 @@ export function createInterface(
   const ranges: RangeRow[] = [];
   const switches: SwitchRow[] = [];
   const cleanups: Array<() => void> = [];
+
+  // The corner HUD refreshes on a fixed 333 ms wall clock rather than per
+  // animation frame, so the number stays readable instead of flickering with
+  // every jittery frame time.
+  const fpsHud = required<HTMLElement>(root, '#hud-fps');
+  let latestFps: number | undefined;
+  const hudTimer = window.setInterval(() => {
+    fpsHud.textContent = latestFps === undefined
+      ? t('readout.empty')
+      : formatNumber(latestFps, 0);
+  }, 333);
+  cleanups.push(() => window.clearInterval(hudTimer));
   let destroyed = false;
 
   for (const [name, definitions] of Object.entries(SECTIONS)) {
@@ -175,6 +189,10 @@ export function createInterface(
     }
   }
 
+  function updatePerformance(fps: number): void {
+    latestFps = Number.isFinite(fps) ? fps : undefined;
+  }
+
   function syncParameters(next: AppParameters): void {
     for (const row of ranges) writeRange(row, getPath(next, row.definition.path) as number);
     for (const row of switches) row.input.checked = Boolean(getPath(next, row.definition.path));
@@ -215,6 +233,10 @@ export function createInterface(
     setText(root, '#readout-time',
       readouts.timeScale ?? `${formatNumber(4.925e-6 * next.blackHole.massSolar, 2)} s`);
 
+    const deviceReadout = required<HTMLElement>(root, '#readout-device');
+    deviceReadout.textContent = readouts.device ?? t('readout.empty');
+    deviceReadout.title = t('readout.deviceTooltip');
+
     required<HTMLElement>(root, '#readout-horizon').title = t('readout.horizonTooltip', {
       ergosphere: formatNumber(readouts.ergosphereRadius ?? 2, 3),
     });
@@ -248,6 +270,7 @@ export function createInterface(
   return {
     canvas,
     updateReadouts,
+    updatePerformance,
     syncParameters,
     showMessage,
     setStatus,

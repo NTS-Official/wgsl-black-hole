@@ -72,6 +72,7 @@ function frame(time: number): void {
   renderer.render(parameters, diskInner);
 
   smoothedFrameMs = smoothedFrameMs * 0.9 + Math.min(time - lastTime(time), 250) * 0.1;
+  ui.updatePerformance(1000 / smoothedFrameMs);
   readoutAccumulator += 1;
   if (readoutAccumulator >= 12) {
     readoutAccumulator = 0;
@@ -195,6 +196,7 @@ function resetAll(): void {
   const defaults = cloneDefaults();
   parameters.blackHole = defaults.blackHole;
   parameters.disk = defaults.disk;
+  parameters.jet = defaults.jet;
   parameters.background = defaults.background;
   parameters.camera = defaults.camera;
   parameters.quality = defaults.quality;
