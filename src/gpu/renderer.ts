@@ -29,8 +29,10 @@ export interface RendererStats {
 
 const STATS_BYTES = 32;
 const STATS_WINDOW = 8;
-/** resolution/jitter plus ten vec4f slots, each 16 bytes. */
-const UNIFORM_BYTES = 192;
+/** resolution/jitter plus eleven vec4f slots, each 16 bytes. */
+const UNIFORM_BYTES = 208;
+/** Upper temperature of the blackbody table, mirrored by BLACKBODY_MAX_T in the shader. */
+const BLACKBODY_MAX_TEMPERATURE = 60_000;
 /** exposure plus three unused floats: the vec3f padding aligns the block to 32 bytes. */
 const TONE_UNIFORM_BYTES = 32;
 /**
@@ -61,6 +63,8 @@ export class BlackHoleRenderer {
   private toneBindGroups: [GPUBindGroup, GPUBindGroup] | undefined;
   private diskBuffer: GPUBuffer | undefined;
   private diskEntryCount = 0;
+  /** Peak rest-frame temperature of the uploaded disk table, in kelvin. */
+  private diskPeakTemperature = 0;
   private width = 0;
   private height = 0;
   private frameIndex = 0;
@@ -241,6 +245,9 @@ export class BlackHoleRenderer {
       packed[i * 4 + 3] = 1;
     }
     this.device.queue.writeBuffer(this.diskBuffer!, 0, packed);
+    let peak = 0;
+    for (let i = 0; i < temperatures.length; i++) peak = Math.max(peak, temperatures[i]);
+    this.diskPeakTemperature = peak;
     // The emitted spectrum changed, so the accumulated average is stale.
     this.accumulated = 0;
   }
@@ -272,7 +279,7 @@ export class BlackHoleRenderer {
     const weight = this.accumulated === 0 ? 1 : 1 / (this.accumulated + 1);
     this.device.queue.writeBuffer(
       this.uniformBuffer, 0,
-      createUniforms(parameters, this.width, this.height, innerRadius, weight, this.accumulated, this.skyLoaded),
+      createUniforms(parameters, this.width, this.height, innerRadius, weight, this.accumulated, this.skyLoaded, this.diskPeakTemperature),
     );
 
     const encoder = this.device.createCommandEncoder();
@@ -439,7 +446,7 @@ function sceneKeyOf(parameters: AppParameters, innerRadius: number, width: numbe
     width, height, innerRadius,
     camera.distance, camera.fov, camera.yaw, camera.inclination, camera.panX, camera.panY,
     blackHole.spin, blackHole.charge,
-    disk.outerRadius, disk.enabled ? 1 : 0, disk.brightness, disk.temperatureScale,
+    disk.outerRadius, disk.enabled ? 1 : 0, disk.brightness, disk.temperatureScale, disk.nebula,
     jet.enabled ? 1 : 0, jet.power, jet.openingAngle, jet.lorentzFactor,
     background.brightness, background.rotation,
     quality.stepSize, quality.maxSteps, quality.subSteps,
@@ -454,6 +461,7 @@ function createUniforms(
   blendWeight: number,
   sampleIndex: number,
   skyLoaded: boolean,
+  diskPeakTemperature: number,
 ): Float32Array<ArrayBuffer> {
   const { camera, blackHole, disk, jet, background, quality } = parameters;
   const origin = spherical(camera.distance, camera.inclination, camera.yaw);
@@ -471,7 +479,7 @@ function createUniforms(
   right = yawedRight;
   const discriminant = Math.max(0, 1 - blackHole.spin ** 2 - blackHole.charge ** 2);
   const horizon = 1 + Math.sqrt(discriminant);
-  const values: Float32Array<ArrayBuffer> = new Float32Array(48);
+  const values: Float32Array<ArrayBuffer> = new Float32Array(52);
   const vectors: number[][] = [
     [width, height, sampleIndex, 0],
     [camera.distance, camera.fov, camera.yaw, camera.inclination],
@@ -489,6 +497,11 @@ function createUniforms(
     [...up, 0],
     [...forward, 0],
     [...origin, 0],
+    // nebula.x scales the clumpiness and the line emission; nebula.y is the
+    // peak of the thermal source function (T/T_max)^4, which the line source
+    // function is tied to because the lines are powered by the disk's own
+    // radiation.
+    [disk.nebula, ((diskPeakTemperature * disk.temperatureScale) / BLACKBODY_MAX_TEMPERATURE) ** 4, 0, 0],
   ];
   vectors.forEach((vector, index) => values.set(vector, index * 4));
   return values;

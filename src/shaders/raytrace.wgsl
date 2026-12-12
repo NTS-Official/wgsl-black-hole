@@ -19,6 +19,10 @@ struct Uniforms {
   up: vec4f,
   forward: vec4f,
   origin: vec4f,
+  // x is how nebulous the disk is (0 = the optically thick thin disk, 1 = fully
+  // clumpy and line emitting), y the peak of the thermal source function
+  // (T_peak / T_max)^4, which sets the strength of the line emission.
+  nebula: vec4f,
 };
 
 struct RayState {
@@ -419,38 +423,263 @@ fn circularEmitter(radius: f32, spin: f32) -> vec4f {
   return vec4f(energy, angularMomentum, ut, omega * ut);
 }
 
-fn sampleDisk(state: RayState) -> vec3f {
-  if u.disk.z < 0.5 || state.r < u.disk.x || state.r > u.disk.y { return vec3f(0.0); }
+// ---------------------------------------------------------------------------
+// Nebular disk
+//
+// The disk is a clumpy, vertically extended atmosphere rather than an opaque
+// surface. Each polar slice of a ray that passes through it is integrated with
+// emission and absorption,
+//
+//   dI = S (1 - exp(-dtau)),   dtau = kappa rho ds,
+//
+// which is the ordinary transfer equation for a stratified medium. The two
+// limits are the two familiar ones: at large optical depth the source function
+// is the Planck function and the density drops out, which is the old optically
+// thick disk; in a tenuous lane the medium is see-through and radiates as
+// rho^2, which is what makes a nebula look like one. A ray is therefore never
+// terminated by a surface -- it is attenuated until its transmittance is
+// negligible.
+// ---------------------------------------------------------------------------
+
+// Scale height over radius of the thin-disk limit and of the fully nebulous
+// disk. H = c_s / Omega; a gas-pressure dominated Shakura-Sunyaev disk flares
+// slowly, H/r ~ r^{1/8}, which is the exponent in diskScaleHeight().
+const DISK_THIN_H: f32 = 0.018;
+const DISK_NEBULAR_H: f32 = 0.055;
+const DISK_FLARE: f32 = 0.125;
+// The atmosphere is truncated this many scale heights above and below the
+// midplane; sech^2(4) = 1.3e-3, so the discarded column is below 0.1 %.
+const DISK_SLAB_CUT: f32 = 4.0;
+// Conservative bound on DISK_SLAB_CUT * H / r, used to reject slices that are
+// nowhere near the slab before any other work is done.
+const DISK_SLAB_BOUND: f32 = 0.36;
+// The outer edge is a prescribed taper over the last 30 % of the radius rather
+// than a hard wall: a real disk does not end at a sharp circle.
+const DISK_TAPER_START: f32 = 0.7;
+// Midplane optical depth at normal incidence, before the radial profile. The
+// opaque value reproduces the classic thin disk; the nebulous one keeps the
+// mean thick while leaving the low-density lanes of the turbulence transparent.
+const DISK_TAU_OPAQUE: f32 = 48.0;
+const DISK_TAU_NEBULAR: f32 = 12.0;
+// Lognormal contrast of the density field, i.e. the RMS of ln(rho/rho0).
+// Supersonic turbulence in the warm skin of a disk sits around 1-2.
+const DISK_SIGMA: f32 = 1.25;
+// Turbulent heating: the local mass flux through an annulus fluctuates, so
+// does the radiated flux, and the effective temperature follows as F^(1/4).
+const DISK_TEMPERATURE_SIGMA: f32 = 0.3;
+// Structure field. The pattern is frozen into the flow, so it is sampled in
+// the sheared comoving coordinates (ln r, phi + k ln r, z/H): differential
+// rotation winds a feature by k = |dOmega/dln r| t over its lifetime, which
+// turns isotropic eddies into trailing spirals. k = 2.5 is a fraction of an
+// orbital period of winding for a Keplerian shear rate of 3/2 Omega per e-fold.
+const DISK_WINDING: f32 = 2.5;
+// Lattice cells per e-fold of radius, per turn of azimuth and per scale height.
+const DISK_RADIAL_CELLS: f32 = 8.0;
+const DISK_AZIMUTH_CELLS: i32 = 14;
+const DISK_VERTICAL_CELLS: f32 = 1.25;
+const DISK_OCTAVES: i32 = 3;
+// Mean and reciprocal standard deviation of the octave sum, measured on the
+// same field with a JavaScript port of the functions below, so that the
+// normalised field has zero mean and unit variance. The mean matters: the
+// lognormal density below is mass conserving only for a zero-mean field.
+const DISK_TURBULENCE_MEAN: f32 = 0.23968;
+const DISK_TURBULENCE_INV_STD: f32 = 2.12299;
+// Line emission of the photoionised skin, per unit continuum optical depth.
+// Recombination gives j ~ rho^2, so the ratio to the continuum opacity, which
+// is linear in rho, is itself proportional to rho. The gas is cooler and more
+// neutral further out, where the line opacity is larger. The line source
+// function is the diluted radiation field of the central source, L / (4 pi r^2).
+const DISK_LINE_OPACITY: f32 = 0.9;
+const DISK_LINE_GAIN: f32 = 50.0;
+// Inverse cosine of the angle at which the radiation of the central source
+// strikes the disk surface. The source is the inner disk, not a point, so the
+// light arrives at a shallow slant and only the outermost layers are ionised:
+// the dense part of the disk is shielded and stays a thermal blackbody.
+const DISK_ILLUMINATION_SLANT: f32 = 4.0;
+// The ionisation parameter U ~ L / (n r^2) picks the line that dominates:
+// dense gas is low-ionisation (H-alpha 656 nm with [N II] 658 nm and [S II]
+// 671/673 nm, red), tenuous gas high-ionisation ([O III] 501 nm with H-beta
+// 486 nm, teal). These are display colours of the two line groups in linear
+// sRGB, not a solved line transfer.
+const DISK_IONISATION_SCALE: f32 = 0.6;
+const DISK_LINE_LOW: vec3f = vec3f(1.0, 0.17, 0.24);
+const DISK_LINE_HIGH: vec3f = vec3f(0.12, 0.72, 1.0);
+// A ray whose transmittance has fallen below this is treated as absorbed.
+const MIN_TRANSMITTANCE: f32 = 0.002;
+
+// Proper length of one ray segment for a local static observer. The radial
+// leg is floored in Delta so the length stays finite as a ray nears the
+// horizon instead of piling all of its weight into the last few steps.
+fn segmentLength(before: RayState, after: RayState) -> f32 {
+  let m = metric(0.5 * (before.r + after.r), 0.5 * (before.theta + after.theta));
+  let dr = after.r - before.r;
+  let dtheta = after.theta - before.theta;
+  let dphi = wrapAngle(after.phi - before.phi);
+  let length2 = m.sigma / max(m.delta, 0.25) * dr * dr +
+                m.sigma * dtheta * dtheta + m.gphiphi * dphi * dphi;
+  return sqrt(max(length2, 0.0));
+}
+
+// Isothermal atmosphere in hydrostatic equilibrium,
+//   rho(z) = rho0 sech^2(z / H),   H = c_s / Omega.
+fn diskScaleHeight(r: f32) -> f32 {
+  let flare = pow(max(r / u.disk.x, 1.0), DISK_FLARE);
+  return mix(DISK_THIN_H, DISK_NEBULAR_H, u.nebula.x) * r * flare;
+}
+
+// Radial profile of the midplane optical depth at normal incidence. The scaling
+// is the Shakura-Sunyaev surface density, Sigma ~ r^(-3/4) (1 - sqrt(r_in/r)):
+// the second factor is the zero-torque boundary at the inner edge, beyond which
+// the gas plunges.
+fn diskColumn(r: f32) -> f32 {
+  if (r <= u.disk.x || r >= u.disk.y) { return 0.0; }
+  let ratio = u.disk.x / r;
+  let taper = 1.0 - smoothstep(DISK_TAPER_START * u.disk.y, u.disk.y, r);
+  return (1.0 - sqrt(ratio)) * pow(ratio, 0.75) * taper;
+}
+
+fn diskTau0() -> f32 {
+  return exp(mix(log(DISK_TAU_OPAQUE), log(DISK_TAU_NEBULAR), u.nebula.x));
+}
+
+fn latticeHash(cell: vec3i) -> f32 {
+  let q = bitcast<vec3u>(cell);
+  var h = (q.x * 0x9E3779B1u) ^ (q.y * 0x85EBCA77u) ^ (q.z * 0xC2B2AE3Du);
+  h ^= h >> 15u;
+  h *= 0x2C1B3C6Du;
+  h ^= h >> 12u;
+  h *= 0x297A2D39u;
+  h ^= h >> 15u;
+  return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// Value noise on an integer lattice whose second axis wraps after `period`
+// cells, so the pattern closes on itself after one turn of azimuth.
+fn periodicNoise(p: vec3f, period: i32) -> f32 {
+  let cell = vec3i(floor(p));
+  let f = p - floor(p);
+  let fade = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  let y0 = ((cell.y % period) + period) % period;
+  let y1 = ((cell.y + 1) % period + period) % period;
+  let c00 = mix(latticeHash(vec3i(cell.x, y0, cell.z)), latticeHash(vec3i(cell.x + 1, y0, cell.z)), fade.x);
+  let c10 = mix(latticeHash(vec3i(cell.x, y1, cell.z)), latticeHash(vec3i(cell.x + 1, y1, cell.z)), fade.x);
+  let c01 = mix(latticeHash(vec3i(cell.x, y0, cell.z + 1)), latticeHash(vec3i(cell.x + 1, y0, cell.z + 1)), fade.x);
+  let c11 = mix(latticeHash(vec3i(cell.x, y1, cell.z + 1)), latticeHash(vec3i(cell.x + 1, y1, cell.z + 1)), fade.x);
+  return mix(mix(c00, c10, fade.y), mix(c01, c11, fade.y), fade.z);
+}
+
+// Zero-mean, unit-variance structure field of the disk gas.
+fn diskTurbulence(r: f32, theta: f32, phi: f32, scaleHeight: f32) -> f32 {
+  let logR = log(max(r / u.disk.x, 1.0));
+  // Trailing: the pattern lags behind at larger radii for the sense in which
+  // the gas orbits, which is the sense of the spin (and prograde at a = 0).
+  let sense = select(-1.0, 1.0, u.hole.x >= 0.0);
+  var p = vec3f(logR * DISK_RADIAL_CELLS,
+                (phi + sense * DISK_WINDING * logR) * (f32(DISK_AZIMUTH_CELLS) / TAU),
+                r * cos(theta) / scaleHeight * DISK_VERTICAL_CELLS);
+  var period = DISK_AZIMUTH_CELLS;
+  var amplitude = 1.0;
+  var sum = 0.0;
+  for (var octave = 0; octave < DISK_OCTAVES; octave++) {
+    let n = periodicNoise(p, period) * 2.0 - 1.0;
+    // The largest scale stays smooth and sets the cloud structure; the finer
+    // ones are ridged, because compressible turbulence piles gas into thin
+    // sheets and filaments along the zero crossings of the field.
+    let octaveValue = select(1.0 - 2.0 * abs(n), n, octave == 0);
+    sum += amplitude * octaveValue;
+    p = p * 2.0;
+    period = period * 2;
+    amplitude = amplitude * 0.5;
+  }
+  return (sum - DISK_TURBULENCE_MEAN) * DISK_TURBULENCE_INV_STD;
+}
+
+// Source function of the gas at `state`, per unit continuum optical depth.
+// `density` is rho / rho0 including the vertical profile and the turbulence,
+// `illumination` the fraction of the central source's ionising radiation that
+// reaches the point.
+fn diskSource(state: RayState, density: f32, turbulence: f32, illumination: f32) -> vec3f {
   let emitter = circularEmitter(state.r, u.hole.x);
   let emittedFrequency = state.energy * emitter.z - state.angularMomentum * emitter.w;
   if emittedFrequency <= 1e-7 { return vec3f(0.0); }
   let g = clamp(state.energy / emittedFrequency, 0.025, 20.0);
-  let restTemperature = diskTemperature(state.r) * u.render.y;
-  let observedTemperature = g * restTemperature;
-  return blackbody(observedTemperature).xyz * (g * g * g * u.disk.w);
+  let restTemperature = diskTemperature(state.r) * u.render.y *
+                        exp(DISK_TEMPERATURE_SIGMA * u.nebula.x * turbulence);
+  let thermal = blackbody(g * restTemperature).xyz;
+
+  let ratio = u.disk.x / state.r;
+  // Line opacity relative to the continuum. Only the ionised skin carries it,
+  // so it is weighted by the illumination, which is what keeps the shielded
+  // interior a blackbody. It grows with density (Case B recombination) and
+  // outward, where the gas is cooler and more neutral.
+  let lineOpacity = DISK_LINE_OPACITY * u.nebula.x * density * pow(1.0 / ratio, 1.5) * illumination;
+  let ionisation = clamp(DISK_IONISATION_SCALE * ratio * ratio / max(density, 1e-3), 0.0, 1.0);
+  let line = mix(DISK_LINE_LOW, DISK_LINE_HIGH, ionisation) *
+             (DISK_LINE_GAIN * u.nebula.y * ratio * ratio);
+  // Two opacities, one source function: kappa_c B + kappa_l S_l over the total.
+  // The denominator is the line's own self-absorption, which caps its
+  // brightness at the source function of the line.
+  return ((thermal + lineOpacity * line) / (1.0 + lineOpacity)) * (g * g * g * u.disk.w);
 }
 
-// The disk is optically thick, so a ray terminates at the first crossing of the
-// equatorial plane inside the annulus. Accumulating every crossing instead made
-// a grazing ray re-sample the same annulus dozens of times and produced a dotted
-// vertical band through the shadow: near-meridional rays oscillate about the
-// plane, and each pass added a whole surface brightness.
-fn firstDiskHit(before: RayState, after: RayState) -> vec4f {
-  if u.disk.z < 0.5 { return vec4f(0.0); }
-  let z0 = cos(before.theta);
-  let z1 = cos(after.theta);
-  // A crossing needs a sign change with a non-negligible plane-parallel step.
-  // Grazing rays can flip the sign while barely moving in z, and accepting those
-  // produced coincident hits on the same annulus.
-  if z0 * z1 > 0.0 || abs(z0 - z1) < 1e-6 { return vec4f(0.0); }
-  let t = clamp(z0 / (z0 - z1), 0.0, 1.0);
+// One polar slice of the ray: the part of it inside the disk atmosphere is
+// integrated in closed form across the sech^2 profile, and the turbulence is
+// sampled once in the middle of that part. The closed form matters because a
+// face-on ray steps clean over the whole slab in a single slice.
+fn diskSegment(before: RayState, after: RayState,
+               radiance: ptr<function, vec3f>, transmittance: ptr<function, f32>) {
+  if u.disk.z < 0.5 { return; }
+  let rMid = 0.5 * (before.r + after.r);
+  let z0 = before.r * cos(before.theta);
+  let z1 = after.r * cos(after.theta);
+  if (z0 * z1 > 0.0 && min(abs(z0), abs(z1)) > DISK_SLAB_BOUND * rMid) { return; }
+  if (rMid <= u.disk.x || rMid >= u.disk.y) { return; }
+
+  let scaleHeight = diskScaleHeight(rMid);
+  let cut = DISK_SLAB_CUT * scaleHeight;
+  let lo = max(min(z0, z1), -cut);
+  let hi = min(max(z0, z1), cut);
+  if (lo >= hi) { return; }
+  let column = diskColumn(rMid);
+  if (column <= 0.0) { return; }
+  let length = segmentLength(before, after);
+  if (length <= 0.0) { return; }
+
+  // Mean of sech^2(z/H) over [lo, hi]. The difference of tanh is written as
+  // sinh(span) / (cosh(lo) cosh(hi)), which stays exact as the span goes to
+  // zero -- the limit of a ray running parallel to the plane inside the slab.
+  let span = (hi - lo) / scaleHeight;
+  let profile = sinh(span) / (max(span, 1e-6) * cosh(lo / scaleHeight) * cosh(hi / scaleHeight));
+  let dz = z1 - z0;
+  let parallel = abs(dz) < 1e-9 * scaleHeight;
+  let fraction = select((hi - lo) / abs(dz), 1.0, parallel);
+  let tMid = select(clamp((0.5 * (lo + hi) - z0) / dz, 0.0, 1.0), 0.5, parallel);
+
   var hit = before;
-  hit.r = mix(before.r, after.r, t);
-  hit.theta = mix(before.theta, after.theta, t);
-  hit.pr = mix(before.pr, after.pr, t);
-  hit.ptheta = mix(before.ptheta, after.ptheta, t);
-  if hit.r < u.disk.x || hit.r > u.disk.y { return vec4f(0.0); }
-  return vec4f(sampleDisk(hit), 1.0);
+  hit.r = mix(before.r, after.r, tMid);
+  hit.theta = mix(before.theta, after.theta, tMid);
+  hit.phi = wrapAngle(before.phi + wrapAngle(after.phi - before.phi) * tMid);
+
+  let turbulence = diskTurbulence(hit.r, hit.theta, hit.phi, diskScaleHeight(hit.r));
+  let sigma = DISK_SIGMA * u.nebula.x;
+  // Lognormal density: the PDF of supersonic turbulence, and mass conserving
+  // because the field has zero mean.
+  let density = exp(sigma * turbulence - 0.5 * sigma * sigma);
+  // kappa rho0 = tau0 / (2 H), because the column of sech^2 over the whole
+  // atmosphere is 2 H.
+  let tau = 0.5 * diskTau0() * column * density * profile * fraction * length / scaleHeight;
+  if (tau <= 0.0) { return; }
+  // Optical depth from the top of the atmosphere down to the sample, at normal
+  // incidence. The ionising radiation of the central source reaches the layers
+  // whose slant optical depth is of order one; deeper gas is shielded by the
+  // disk itself and emits the thermal continuum alone.
+  let verticalTau = 0.5 * diskTau0() * column * density *
+                    (1.0 - tanh(hit.r * cos(hit.theta) / scaleHeight));
+  let illumination = exp(-DISK_ILLUMINATION_SLANT * verticalTau);
+  let absorbed = 1.0 - exp(-tau);
+  *radiance += *transmittance *
+               diskSource(hit, density * profile, turbulence, illumination) * absorbed;
+  *transmittance *= 1.0 - absorbed;
 }
 
 // Relativistic jet: an optically thin, ballistic outflow confined to a cone
@@ -494,15 +723,7 @@ fn jetEmission(before: RayState, after: RayState) -> vec3f {
   let across = max(1.0 - axisAngle / thetaOpen, 0.0);
   let taper = across * across;
 
-  let m = metric(radius, 0.5 * (before.theta + after.theta));
-  let dr = after.r - before.r;
-  let dtheta = after.theta - before.theta;
-  let dphi = wrapAngle(after.phi - before.phi);
-  // delta is floored so the emission measure stays finite as the ray nears the
-  // horizon instead of piling all of its weight into the last few steps.
-  let length2 = m.sigma / max(m.delta, 0.25) * dr * dr +
-                m.sigma * dtheta * dtheta + m.gphiphi * dphi * dphi;
-  let length = sqrt(max(length2, 0.0));
+  let length = segmentLength(before, after);
   if length <= 0.0 { return vec3f(0.0); }
 
   // Cosine between the fluid velocity and the photon's direction towards the
@@ -542,45 +763,40 @@ fn jetEmission(before: RayState, after: RayState) -> vec3f {
 }
 
 // The exact barrier map is one big jump in theta, so it is applied in POLAR_SLICES
-// pieces purely to give the equatorial-plane crossing test a chance to fire. The
-// composition of exact flows is still the exact flow, so this changes nothing
-// numerically -- only how finely the disk intersection is bracketed.
+// pieces purely to give the disk a chance to absorb the ray at a well-defined
+// place. The composition of exact flows is still the exact flow, so this
+// changes nothing numerically -- only how finely the slab is bracketed.
 const POLAR_SLICES: i32 = 4;
 fn polarBarrierWithDisk(state: ptr<function, RayState>, h: f32,
-                        radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) {
+                        radiance: ptr<function, vec3f>, transmittance: ptr<function, f32>) {
   let slice = h / f32(POLAR_SLICES);
   for (var index = 0; index < POLAR_SLICES; index = index + 1) {
     let before = *state;
     polarBarrier(state, slice);
-    if *opaque > 0.5 { return; }
-    let hit = firstDiskHit(before, *state);
-    if hit.w > 0.5 {
-      *radiance += hit.xyz;
-      *opaque = 1.0;
-      return;
-    }
+    diskSegment(before, *state, radiance, transmittance);
+    if *transmittance < MIN_TRANSMITTANCE { return; }
   }
 }
 
 // V(h) = e^{h/2 T} e^{h U} e^{h/2 T}, split so the disk can be tested throughout.
 fn potentialStageWithDisk(state: ptr<function, RayState>, h: f32,
-                          radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) {
-  polarBarrierWithDisk(state, 0.5 * h, radiance, opaque);
-  if *opaque > 0.5 { return; }
+                          radiance: ptr<function, vec3f>, transmittance: ptr<function, f32>) {
+  polarBarrierWithDisk(state, 0.5 * h, radiance, transmittance);
+  if *transmittance < MIN_TRANSMITTANCE { return; }
   potentialKick(state, h);
-  polarBarrierWithDisk(state, 0.5 * h, radiance, opaque);
+  polarBarrierWithDisk(state, 0.5 * h, radiance, transmittance);
 }
 
 // Returns 0 = advanced, 1 = absorbed by the disk, 2 = implicit radial solve failed.
 fn transformedStep(state: ptr<function, RayState>, h: f32,
-                   radiance: ptr<function, vec3f>, opaque: ptr<function, f32>) -> i32 {
+                   radiance: ptr<function, vec3f>, transmittance: ptr<function, f32>) -> i32 {
   // V(h/2) S_R(h) V(h/2), with S_R = EulerA(h/2) then EulerB(h/2).
-  potentialStageWithDisk(state, 0.5 * h, radiance, opaque);
-  if *opaque > 0.5 { return 1; }
+  potentialStageWithDisk(state, 0.5 * h, radiance, transmittance);
+  if *transmittance < MIN_TRANSMITTANCE { return 1; }
   if !radialEulerA(state, 0.5 * h) { return 2; }
   if !radialEulerB(state, 0.5 * h) { return 2; }
-  potentialStageWithDisk(state, 0.5 * h, radiance, opaque);
-  if *opaque > 0.5 { return 1; }
+  potentialStageWithDisk(state, 0.5 * h, radiance, transmittance);
+  if *transmittance < MIN_TRANSMITTANCE { return 1; }
   return 0;
 }
 
@@ -674,21 +890,25 @@ fn fragmentMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let subSteps = max(1, i32(u.render.w));
   let subH = h / f32(subSteps);
   var stepsTaken = 0;
-  var opaque = 0.0;
+  // Fraction of the ray's light that has not been absorbed by the disk.
+  var transmittance = 1.0;
 
   for (var step = 0; step < maxSteps; step++) {
     stepsTaken = step + 1;
     let oldPhiRate = phiRate(state);
     for (var subStep = 0; subStep < subSteps; subStep++) {
       let previous = state;
-      let status = transformedStep(&state, subH, &radiance, &opaque);
+      let status = transformedStep(&state, subH, &radiance, &transmittance);
       // The jet is optically thin, so it never terminates the ray: each segment
-      // inside a cone just adds its own emissivity to the running integral.
-      if opaque < 0.5 { radiance += jetEmission(previous, state); }
+      // inside a cone just adds its own emissivity to the running integral,
+      // dimmed by whatever disk gas the light has already had to cross.
+      if transmittance >= MIN_TRANSMITTANCE {
+        radiance += jetEmission(previous, state) * transmittance;
+      }
       if status == 1 { break; }
       if status == 2 { failed = true; break; }
     }
-    if opaque > 0.5 { break; }
+    if transmittance < MIN_TRANSMITTANCE { break; }
     if failed {
       // The implicit radial solve degenerates as Delta -> 0. An inward ray that
       // dies just outside the horizon is captured, not a numerical failure.
@@ -704,12 +924,12 @@ fn fragmentMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
   }
 
-  if opaque < 0.5 && escaped {
-    radiance += background(outgoingDirection(state));
+  if transmittance >= MIN_TRANSMITTANCE && escaped {
+    radiance += background(outgoingDirection(state)) * transmittance;
   }
-  if opaque < 0.5 && failed {
+  if transmittance >= MIN_TRANSMITTANCE && failed {
     // Visible numerical failure instead of silently calling it a black-hole hit.
-    radiance += vec3f(0.035, 0.0, 0.055);
+    radiance += vec3f(0.035, 0.0, 0.055) * transmittance;
   }
   // One in four pixels reports, which keeps the atomic traffic off the critical path.
   let pixelIndex = u32(position.x) + u32(position.y) * u32(u.resolution.x);

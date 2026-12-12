@@ -59,6 +59,7 @@ export const SECTIONS: Record<SectionName, ControlDefinition[]> = {
     { kind: 'range', path: 'disk.accretionRate', label: 'control.accretionRate', hint: 'control.accretionRate.hint', min: 1e-9, max: 1e-4, step: 1e-9, logarithmic: true, unit: 'accretion' },
     { kind: 'range', path: 'disk.temperatureScale', label: 'control.temperatureScale', min: 0.4, max: 2, step: 0.01, unit: 'times' },
     { kind: 'range', path: 'disk.brightness', label: 'control.diskBrightness', min: 0, max: 4, step: 0.01, unit: 'times' },
+    { kind: 'range', path: 'disk.nebula', label: 'control.diskNebula', hint: 'control.diskNebula.hint', min: 0, max: 1, step: 0.01, unit: 'times' },
   ],
   jet: [
     { kind: 'switch', id: 'jet-enabled', path: 'jet.enabled', label: 'control.jetEnabled', hint: 'control.jetEnabled.hint' },

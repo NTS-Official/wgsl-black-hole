@@ -139,9 +139,11 @@ test('accumulates disk emission once per ray, not once per plane crossing', asyn
     return total / frame.height;
   };
 
-  // Near-meridional rays oscillate about the equatorial plane. While each
-  // crossing added surface brightness, the central column was far brighter than
-  // its neighbours and showed up as a dotted vertical band through the shadow.
+  // Near-meridional rays oscillate about the equatorial plane. When every
+  // crossing added a whole surface brightness, the central column came out far
+  // brighter than its neighbours and showed up as a dotted vertical band
+  // through the shadow. The disk absorbs now, so a repeated pass is attenuated
+  // by what it already crossed instead of adding up.
   const centre = Math.floor(frame.width / 2);
   const neighbours = [centre - 9, centre - 6, centre + 6, centre + 9];
   const reference = neighbours.reduce((sum, x) => sum + columnMean(x), 0) / neighbours.length;

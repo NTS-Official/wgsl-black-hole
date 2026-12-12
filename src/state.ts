@@ -16,6 +16,12 @@ export interface DiskParameters {
   accretionRate: number;
   temperatureScale: number;
   brightness: number;
+  /**
+   * How nebulous the disk is, from 0 (the optically thick thin disk: smooth
+   * blackbody, no clumpiness, no line emission) to 1 (a clumpy, vertically
+   * extended, partly transparent atmosphere that also radiates in lines).
+   */
+  nebula: number;
 }
 
 export interface JetParameters {
@@ -86,6 +92,7 @@ export const DEFAULT_PARAMETERS: AppParameters = {
     accretionRate: 2e-5,
     temperatureScale: 1,
     brightness: 1,
+    nebula: 0.8,
   },
   jet: {
     enabled: true,
