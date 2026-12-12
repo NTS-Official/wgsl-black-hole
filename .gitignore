@@ -9,5 +9,11 @@ playwright-report/
 test-results/
 
 # GraphFlow Cache
-/.graphflow-cache
-/graphflow-out
+.graphflow-cache/
+graphflow-out/
+
+# Agent
+.workbuddy/
+
+# Cache
+.cache/

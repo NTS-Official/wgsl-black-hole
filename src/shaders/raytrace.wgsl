@@ -12,8 +12,8 @@ struct Uniforms {
   // opening angle and w the terminal bulk Lorentz factor.
   jet: vec4f,
   render: vec4f,
-  // x is the sky brightness, y the panorama rotation, z flags whether the plate
-  // loaded, w is unused.
+  // x is the sky brightness, y the panorama rotation about the polar axis,
+  // z flags whether the cube map loaded, w is unused.
   sky: vec4f,
   right: vec4f,
   up: vec4f,
@@ -41,15 +41,23 @@ struct RayState {
 // static view converges to an anti-aliased average instead of aliasing the
 // strongly lensed higher-order disk images into dotted bands.
 @group(0) @binding(4) var previousFrame: texture_2d<f32>;
-// Equirectangular photographic sky plate. It is sampled only for rays that
-// escape, so it costs nothing on captured or disk-terminated rays.
-@group(0) @binding(5) var skyTexture: texture_2d<f32>;
+// Photographic sky cube map. It is sampled only for rays that escape, so it
+// costs nothing on captured or disk-terminated rays.
+@group(0) @binding(5) var skyTexture: texture_cube<f32>;
 @group(0) @binding(6) var skySampler: sampler;
 
 const PI: f32 = 3.141592653589793;
 const TAU: f32 = 6.283185307179586;
 const HALF_PI: f32 = 1.5707963267948966;
 const BLACKBODY_MAX_T: f32 = 60000.0;
+// The cube map is authored as a game skybox, about a hundred times darker than
+// the nebula plate it replaced (linear mean 0.0009 against 0.086). Scaling it
+// here rather than in the asset keeps the 8-bit source untouched: the gain is
+// applied to sampled floats, so no highlight is clipped and no dark step is
+// requantised, and the background slider keeps its old meaning. The value is
+// chosen by eye rather than by matching the old mean, which would wash the
+// black sky between the arms out to grey.
+const SKY_GAIN: f32 = 24.0;
 
 // Fold an azimuth into (-PI, PI].
 //
@@ -621,16 +629,15 @@ fn starLayer(direction: vec3f, scale: f32, threshold: f32) -> vec3f {
 fn background(direction: vec3f) -> vec3f {
   let stars = starLayer(direction, 155.0, 0.965) + starLayer(direction, 330.0, 0.985);
   if u.sky.z > 0.5 {
-    // Equirectangular plate, linearised by the sRGB texture format. The plate
-    // already contains field stars, so the procedural layer is heavily reduced
-    // instead of being dropped: a few crisp points recover the sub-pixel stars
-    // that a 2048-wide plate smears away.
+    // Cube map, linearised by the sRGB texture format, turned about the polar
+    // axis by the panorama rotation. The map already contains field stars, so
+    // the procedural layer is heavily reduced instead of being dropped: a few
+    // crisp points recover the sub-pixel stars a 2048-wide face smears away.
     let dir = normalize(direction);
-    let latitude = asin(clamp(dir.z, -1.0, 1.0));
-    let turn = fract((atan2(dir.y, dir.x) + u.sky.y) / (2.0 * PI));
-    let uv = vec2f(turn, 0.5 - latitude / PI);
-    let plate = textureSampleLevel(skyTexture, skySampler, uv, 0.0).xyz;
-    return plate * u.sky.x + stars * 0.1;
+    let turn = u.sky.y;
+    let rotated = vec3f(cos(turn) * dir.x - sin(turn) * dir.y, sin(turn) * dir.x + cos(turn) * dir.y, dir.z);
+    let plate = textureSampleLevel(skyTexture, skySampler, rotated, 0.0).xyz;
+    return plate * (u.sky.x * SKY_GAIN) + stars * 0.1;
   }
   // A very faint large-scale sky floor; all structure still comes from lensed rays.
   return stars + vec3f(0.0007, 0.0011, 0.0021);

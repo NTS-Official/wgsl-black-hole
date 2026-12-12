@@ -2,7 +2,15 @@ import type { AppParameters } from '../state';
 import { createBlackbodyTable } from './spectral';
 import raytraceShader from '../shaders/raytrace.wgsl?raw';
 import tonemapShader from '../shaders/tonemap.wgsl?raw';
-import skyImageUrl from '../assets/sky.jpg';
+import skyPositiveX from '../assets/skybox/px.jpg';
+import skyNegativeX from '../assets/skybox/nx.jpg';
+import skyPositiveY from '../assets/skybox/py.jpg';
+import skyNegativeY from '../assets/skybox/ny.jpg';
+import skyPositiveZ from '../assets/skybox/pz.jpg';
+import skyNegativeZ from '../assets/skybox/nz.jpg';
+
+/** Layer order of a WebGPU cube map. */
+const SKY_FACE_URLS = [skyPositiveX, skyNegativeX, skyPositiveY, skyNegativeY, skyPositiveZ, skyNegativeZ];
 
 export interface RendererOptions {
   onDeviceLost: (message: string) => void;
@@ -43,7 +51,7 @@ export class BlackHoleRenderer {
   private readonly rayPipeline: GPURenderPipeline;
   private readonly tonePipeline: GPURenderPipeline;
   private readonly sampler: GPUSampler;
-  /** Equirectangular sky plate; a 1x1 black fallback when the plate is missing. */
+  /** Photographic sky cube map; a 1x1 black fallback when the faces are missing. */
   private readonly skyTexture: GPUTexture;
   private readonly skySampler: GPUSampler;
   private readonly skyLoaded: boolean;
@@ -197,11 +205,12 @@ export class BlackHoleRenderer {
     const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     const { texture: skyTexture, loaded: skyLoaded } = await createSkyTexture(device);
     const skySampler = device.createSampler({
-      label: 'Equirectangular sky sampler',
+      label: 'Sky cube map sampler',
       magFilter: 'linear',
       minFilter: 'linear',
-      addressModeU: 'repeat',
+      addressModeU: 'clamp-to-edge',
       addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
     });
     return new BlackHoleRenderer(
       device, canvas, context, uniformBuffer, toneUniformBuffer, spectrumBuffer, statsBuffer, statsStaging,
@@ -401,7 +410,7 @@ export class BlackHoleRenderer {
         { binding: 2, resource: { buffer: this.spectrumBuffer } },
         { binding: 3, resource: { buffer: this.statsBuffer } },
         { binding: 4, resource: this.accumulation![(1 - write) as 0 | 1].createView() },
-        { binding: 5, resource: this.skyTexture.createView() },
+        { binding: 5, resource: this.skyTexture.createView({ dimension: 'cube' }) },
         { binding: 6, resource: this.skySampler },
       ],
     });
@@ -474,7 +483,7 @@ function createUniforms(
     [jet.enabled ? 1 : 0, jet.power, jet.openingAngle, jet.lorentzFactor],
     // render.z carries the accumulation blend weight; render.w the sub-step count.
     [1, disk.temperatureScale, blendWeight, quality.subSteps],
-    // sky.z says whether the photographic plate replaced the procedural sky.
+    // sky.z says whether the photographic cube map replaced the procedural sky.
     [background.brightness, background.rotation, skyLoaded ? 1 : 0, 0],
     [...right, 0],
     [...up, 0],
@@ -513,33 +522,43 @@ function normalize(v: number[]): Vec3 {
   return [v[0] / length, v[1] / length, v[2] / length];
 }
 
-/** Loads the equirectangular plate; a 1x1 black texture keeps the bind group valid. */
+/** Loads the six sky faces; a 1x1 black cube keeps the bind group valid. */
 async function createSkyTexture(device: GPUDevice): Promise<{ texture: GPUTexture; loaded: boolean }> {
-  const makeTexture = (width: number, height: number) => device.createTexture({
-    label: 'Equirectangular sky plate',
-    size: [width, height],
+  const makeTexture = (size: number) => device.createTexture({
+    label: 'Photographic sky cube map',
+    size: [size, size, 6],
     // rgba8unorm-srgb makes the sampled values linear, which is what the ray
-    // tracer accumulates; the JPEG is authored in sRGB.
+    // tracer accumulates; the JPEGs are authored in sRGB.
     format: 'rgba8unorm-srgb',
     // Dawn's copyExternalImageToTexture also requires RENDER_ATTACHMENT on the
     // destination, even though the texture is only ever sampled here.
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
   try {
-    const response = await fetch(skyImageUrl);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const bitmap = await createImageBitmap(await response.blob(), {
-      colorSpaceConversion: 'none',
-      premultiplyAlpha: 'none',
+    const bitmaps = await Promise.all(SKY_FACE_URLS.map(async (url) => {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return createImageBitmap(await response.blob(), {
+        colorSpaceConversion: 'none',
+        premultiplyAlpha: 'none',
+      });
+    }));
+    const size = bitmaps[0].width;
+    if (bitmaps.some((bitmap) => bitmap.width !== size || bitmap.height !== size)) {
+      throw new Error('天空立方体贴图的六个面尺寸不一致');
+    }
+    const texture = makeTexture(size);
+    bitmaps.forEach((bitmap, layer) => {
+      device.queue.copyExternalImageToTexture({ source: bitmap }, { texture, origin: [0, 0, layer] }, [size, size]);
+      bitmap.close();
     });
-    const texture = makeTexture(bitmap.width, bitmap.height);
-    device.queue.copyExternalImageToTexture({ source: bitmap }, { texture }, [bitmap.width, bitmap.height]);
-    bitmap.close();
     return { texture, loaded: true };
   } catch (error) {
     console.warn('天空背景图加载失败，回退到程序化星空:', error);
-    const texture = makeTexture(1, 1);
-    device.queue.writeTexture({ texture }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+    const texture = makeTexture(1);
+    for (let layer = 0; layer < 6; layer++) {
+      device.queue.writeTexture({ texture, origin: [0, 0, layer] }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+    }
     return { texture, loaded: false };
   }
 }

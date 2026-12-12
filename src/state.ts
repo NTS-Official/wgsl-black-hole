@@ -35,8 +35,8 @@ export interface JetParameters {
 
 export interface BackgroundParameters {
   /**
-   * Independent multiplier on the sky panorama. The background is a photographic
-   * plate, not a calibrated radiance field, so it is dimmed separately from the
+   * Independent multiplier on the sky cube map. The background is a photographic
+   * map, not a calibrated radiance field, so it is dimmed separately from the
    * disk instead of sharing the disk brightness.
    */
   brightness: number;
